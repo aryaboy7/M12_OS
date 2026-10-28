@@ -27,7 +27,10 @@ fullscreen = 0
 # Core permissions needed by M12 voice/network.
 # Timer/Clock/Calendar permissions support notifications,
 # vibration, wake locks and exact alarms.
-android.permissions = INTERNET,RECORD_AUDIO,READ_MEDIA_AUDIO,READ_MEDIA_VIDEO,READ_MEDIA_IMAGES,READ_CONTACTS,POST_NOTIFICATIONS,SCHEDULE_EXACT_ALARM,USE_FULL_SCREEN_INTENT,VIBRATE,WAKE_LOCK,MODIFY_AUDIO_SETTINGS
+# FOREGROUND_SERVICE + FOREGROUND_SERVICE_MICROPHONE allow the native
+# M12 Voice foreground service to keep an active microphone conversation
+# eligible when the Kivy activity moves to the Android background.
+android.permissions = INTERNET,RECORD_AUDIO,READ_MEDIA_AUDIO,READ_MEDIA_VIDEO,READ_MEDIA_IMAGES,READ_CONTACTS,POST_NOTIFICATIONS,SCHEDULE_EXACT_ALARM,USE_FULL_SCREEN_INTENT,VIBRATE,WAKE_LOCK,MODIFY_AUDIO_SETTINGS,FOREGROUND_SERVICE,FOREGROUND_SERVICE_MICROPHONE
 
 android.api = 35
 android.minapi = 24

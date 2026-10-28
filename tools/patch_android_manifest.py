@@ -4,59 +4,49 @@ from pathlib import Path
 import sys
 
 
-RECEIVER_BLOCK = """        <!-- M12 OS native Timer receiver -->
+ANDROID_COMPONENTS = {
+    "com.m12os.m12os.TimerAlarmReceiver": """
+        <!-- M12 OS native Timer receiver -->
         <receiver
             android:name="com.m12os.m12os.TimerAlarmReceiver"
             android:enabled="true"
             android:exported="false" />
 
+""",
+    "com.m12os.m12os.EventAlarmReceiver": """
         <!-- M12 OS native Calendar Event receiver -->
         <receiver
             android:name="com.m12os.m12os.EventAlarmReceiver"
             android:enabled="true"
             android:exported="false" />
 
+""",
+    "com.m12os.m12os.ClockAlarmReceiver": """
         <!-- M12 OS native Clock Alarm receiver -->
         <receiver
             android:name="com.m12os.m12os.ClockAlarmReceiver"
             android:enabled="true"
             android:exported="false" />
 
+""",
+    "com.m12os.m12os.SpotifyControlReceiver": """
         <!-- M12 OS native Spotify control receiver -->
         <receiver
             android:name="com.m12os.m12os.SpotifyControlReceiver"
             android:enabled="true"
             android:exported="false" />
 
-"""
-
-THREE_RECEIVER_BLOCK = """        <!-- M12 OS native Timer receiver -->
-        <receiver
-            android:name="com.m12os.m12os.TimerAlarmReceiver"
+""",
+    "com.m12os.m12os.VoiceForegroundService": """
+        <!-- M12 OS foreground microphone service -->
+        <service
+            android:name="com.m12os.m12os.VoiceForegroundService"
             android:enabled="true"
-            android:exported="false" />
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
 
-        <!-- M12 OS native Calendar Event receiver -->
-        <receiver
-            android:name="com.m12os.m12os.EventAlarmReceiver"
-            android:enabled="true"
-            android:exported="false" />
-
-        <!-- M12 OS native Clock Alarm receiver -->
-        <receiver
-            android:name="com.m12os.m12os.ClockAlarmReceiver"
-            android:enabled="true"
-            android:exported="false" />
-
-"""
-
-TIMER_ONLY_BLOCK = """        <!-- M12 OS native Timer receiver -->
-        <receiver
-            android:name="com.m12os.m12os.TimerAlarmReceiver"
-            android:enabled="true"
-            android:exported="false" />
-
-"""
+""",
+}
 
 
 def patch_manifest(path: Path) -> bool:
@@ -66,45 +56,75 @@ def patch_manifest(path: Path) -> bool:
 
     text = path.read_text(encoding="utf-8")
 
-    required = (
-        "com.m12os.m12os.TimerAlarmReceiver",
-        "com.m12os.m12os.EventAlarmReceiver",
-        "com.m12os.m12os.ClockAlarmReceiver",
-        "com.m12os.m12os.SpotifyControlReceiver",
-    )
+    missing = [
+        name
+        for name in ANDROID_COMPONENTS
+        if name not in text
+    ]
 
-    if all(item in text for item in required):
+    if not missing:
         print(f"[OK] Already patched: {path}")
         return False
 
-    if THREE_RECEIVER_BLOCK in text:
-        text = text.replace(
-            THREE_RECEIVER_BLOCK,
-            RECEIVER_BLOCK,
-            1,
-        )
-
-    elif TIMER_ONLY_BLOCK in text:
-        text = text.replace(
-            TIMER_ONLY_BLOCK,
-            RECEIVER_BLOCK,
-            1,
-        )
-
-    else:
-        marker = """        </activity>
+    marker = """        </activity>
 
 """
-        if marker not in text:
+
+    if marker in text:
+        insertion = marker
+    else:
+        application_marker = "</application>"
+
+        if application_marker not in text:
             raise RuntimeError(
-                f"Could not find </activity> insertion point in {path}"
+                f"Could not find Android component insertion point in {path}"
             )
 
+        blocks = "".join(
+            ANDROID_COMPONENTS[name]
+            for name in missing
+        )
+
         text = text.replace(
-            marker,
-            marker + RECEIVER_BLOCK,
+            application_marker,
+            blocks + "    " + application_marker,
             1,
         )
+
+        path.write_text(
+            text,
+            encoding="utf-8",
+        )
+
+        verify = path.read_text(
+            encoding="utf-8"
+        )
+
+        still_missing = [
+            name
+            for name in ANDROID_COMPONENTS
+            if name not in verify
+        ]
+
+        if still_missing:
+            raise RuntimeError(
+                f"Patch verification failed for {path}. "
+                f"Missing: {still_missing}"
+            )
+
+        print(f"[PATCHED] {path}")
+        return True
+
+    blocks = "".join(
+        ANDROID_COMPONENTS[name]
+        for name in missing
+    )
+
+    text = text.replace(
+        insertion,
+        insertion + blocks,
+        1,
+    )
 
     path.write_text(
         text,
@@ -115,15 +135,16 @@ def patch_manifest(path: Path) -> bool:
         encoding="utf-8"
     )
 
-    missing = [
-        item
-        for item in required
-        if item not in verify
+    still_missing = [
+        name
+        for name in ANDROID_COMPONENTS
+        if name not in verify
     ]
 
-    if missing:
+    if still_missing:
         raise RuntimeError(
-            f"Patch verification failed for {path}. Missing: {missing}"
+            f"Patch verification failed for {path}. "
+            f"Missing: {still_missing}"
         )
 
     print(f"[PATCHED] {path}")

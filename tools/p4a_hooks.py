@@ -1,31 +1,44 @@
 from pathlib import Path
 
 
-RECEIVERS_XML = """
+ANDROID_COMPONENTS = {
+    "com.m12os.m12os.TimerAlarmReceiver": """
         <!-- M12 OS native Timer receiver -->
         <receiver
             android:name="com.m12os.m12os.TimerAlarmReceiver"
             android:enabled="true"
             android:exported="false" />
-
+""",
+    "com.m12os.m12os.EventAlarmReceiver": """
         <!-- M12 OS native Calendar Event receiver -->
         <receiver
             android:name="com.m12os.m12os.EventAlarmReceiver"
             android:enabled="true"
             android:exported="false" />
-
+""",
+    "com.m12os.m12os.ClockAlarmReceiver": """
         <!-- M12 OS native Clock Alarm receiver -->
         <receiver
             android:name="com.m12os.m12os.ClockAlarmReceiver"
             android:enabled="true"
             android:exported="false" />
-
+""",
+    "com.m12os.m12os.SpotifyControlReceiver": """
         <!-- M12 OS native Spotify control receiver -->
         <receiver
             android:name="com.m12os.m12os.SpotifyControlReceiver"
             android:enabled="true"
             android:exported="false" />
-"""
+""",
+    "com.m12os.m12os.VoiceForegroundService": """
+        <!-- M12 OS foreground microphone service -->
+        <service
+            android:name="com.m12os.m12os.VoiceForegroundService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
+""",
+}
 
 
 def before_apk_assemble(toolchain):
@@ -46,15 +59,14 @@ def before_apk_assemble(toolchain):
 
     text = manifest.read_text(encoding="utf-8")
 
-    required = (
-        "com.m12os.m12os.TimerAlarmReceiver",
-        "com.m12os.m12os.EventAlarmReceiver",
-        "com.m12os.m12os.ClockAlarmReceiver",
-        "com.m12os.m12os.SpotifyControlReceiver",
-    )
+    missing = [
+        name
+        for name in ANDROID_COMPONENTS
+        if name not in text
+    ]
 
-    if all(name in text for name in required):
-        print("[M12Hook] Native receivers already present.")
+    if not missing:
+        print("[M12Hook] Native Android components already present.")
         return
 
     marker = "</application>"
@@ -64,9 +76,14 @@ def before_apk_assemble(toolchain):
             "M12 manifest hook: </application> not found"
         )
 
+    blocks = "".join(
+        ANDROID_COMPONENTS[name]
+        for name in missing
+    )
+
     text = text.replace(
         marker,
-        RECEIVERS_XML + "\n    " + marker,
+        blocks + "\n    " + marker,
         1,
     )
 
@@ -77,18 +94,20 @@ def before_apk_assemble(toolchain):
 
     verify = manifest.read_text(encoding="utf-8")
 
-    missing = [
+    still_missing = [
         name
-        for name in required
+        for name in ANDROID_COMPONENTS
         if name not in verify
     ]
 
-    if missing:
+    if still_missing:
         raise RuntimeError(
-            f"M12 manifest hook verification failed: {missing}"
+            "M12 manifest hook verification failed: "
+            f"{still_missing}"
         )
 
-    print("[M12Hook] TimerAlarmReceiver added.")
-    print("[M12Hook] EventAlarmReceiver added.")
-    print("[M12Hook] ClockAlarmReceiver added.")
-    print("[M12Hook] SpotifyControlReceiver added.")
+    for name in missing:
+        print(
+            "[M12Hook] Added: "
+            + name.rsplit(".", 1)[-1]
+        )

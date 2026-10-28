@@ -304,6 +304,7 @@ class RealtimeVoiceService:
 
         self._android_sdl = None
         self._android_audio_record = None
+        self._android_audio_track = None
         self._android_mic_thread = None
         self._android_mic_device = 0
         self._android_speaker_device = 0
@@ -1254,6 +1255,103 @@ class RealtimeVoiceService:
             )
 
 
+    def _start_android_voice_foreground_service(
+        self,
+    ):
+        """
+        Start the native Android microphone foreground service.
+
+        Use an explicit Android component name instead of pyjnius.autoclass()
+        for the application-defined service class. Android resolves the
+        component from the installed APK even when the class lives in a
+        secondary dex file.
+        """
+        if not IS_ANDROID:
+            return True
+
+        try:
+            from jnius import autoclass
+
+            PythonActivity = autoclass(
+                "org.kivy.android.PythonActivity"
+            )
+            Intent = autoclass(
+                "android.content.Intent"
+            )
+            BuildVersion = autoclass(
+                "android.os.Build$VERSION"
+            )
+
+            activity = PythonActivity.mActivity
+
+            intent = Intent()
+            intent.setClassName(
+                activity.getPackageName(),
+                "com.m12os.m12os.VoiceForegroundService",
+            )
+
+            if int(BuildVersion.SDK_INT) >= 26:
+                activity.startForegroundService(
+                    intent
+                )
+            else:
+                activity.startService(
+                    intent
+                )
+
+            print(
+                "[Realtime] Android Voice foreground service started."
+            )
+            return True
+
+        except Exception as error:
+            print(
+                "[Realtime] Android Voice foreground service start error: "
+                f"{type(error).__name__}: {error}"
+            )
+            return False
+
+    def _stop_android_voice_foreground_service(
+        self,
+    ):
+        """
+        Stop the native Android microphone foreground service.
+        """
+        if not IS_ANDROID:
+            return
+
+        try:
+            from jnius import autoclass
+
+            PythonActivity = autoclass(
+                "org.kivy.android.PythonActivity"
+            )
+            Intent = autoclass(
+                "android.content.Intent"
+            )
+
+            activity = PythonActivity.mActivity
+
+            intent = Intent()
+            intent.setClassName(
+                activity.getPackageName(),
+                "com.m12os.m12os.VoiceForegroundService",
+            )
+
+            activity.stopService(
+                intent
+            )
+
+            print(
+                "[Realtime] Android Voice foreground service stopped."
+            )
+
+        except Exception as error:
+            print(
+                "[Realtime] Android Voice foreground service stop error: "
+                f"{type(error).__name__}: {error}"
+            )
+
     def start_conversation(
         self,
         timeout=20.0,
@@ -1263,10 +1361,13 @@ class RealtimeVoiceService:
 
         Server VAD detects when the user starts and stops speaking.
         """
+        self._start_android_voice_foreground_service()
+
         if not self.start(
             wait_until_ready=True,
             timeout=timeout,
         ):
+            self._stop_android_voice_foreground_service()
             raise RuntimeError(
                 "Realtime connection is not ready. "
                 f"{self._last_error}"
@@ -1369,6 +1470,8 @@ class RealtimeVoiceService:
         """
         Resume the original continuous speech-to-speech conversation.
         """
+        self._start_android_voice_foreground_service()
+
         if not self.is_connected:
             if not self.start(
                 wait_until_ready=True,
@@ -1432,6 +1535,7 @@ class RealtimeVoiceService:
         self._restore_android_audio_mode()
 
         self._release_android_wake_lock()
+        self._stop_android_voice_foreground_service()
 
         # Drop all transient turn state when Voice is stopped. Conversation
         # memory remains intact, but the last local answer (for example a
@@ -1652,16 +1756,11 @@ class RealtimeVoiceService:
             self._speaker_playback_until = 0.0
 
         # On Android, draining the Python queue is not enough. PCM may
-        # already be buffered by SDL and will continue playing unless the
-        # native device queue is cleared explicitly.
+        # already be buffered by AudioTrack and will continue playing unless
+        # the native stream buffer is flushed explicitly.
         if IS_ANDROID:
             try:
-                with self._android_audio_lock:
-                    device_id = self._android_speaker_device
-                    sdl = self._android_sdl
-
-                if device_id and sdl is not None:
-                    sdl.SDL_ClearQueuedAudio(device_id)
+                self._flush_android_speaker_audio()
 
             except Exception as error:
                 print(
@@ -1836,6 +1935,88 @@ class RealtimeVoiceService:
                     self.max_reconnect_delay,
                 )
 
+    async def _restore_session_memory(
+        self,
+        connection,
+    ):
+        """
+        Restore recent persistent M12 AI conversation turns into a newly
+        created OpenAI Realtime conversation without generating a response.
+
+        The Realtime server conversation belongs to one WebSocket connection.
+        When Android backgrounding, a network interruption, or an explicit
+        Voice restart creates a new connection, replay the bounded
+        AISessionMemory history so short follow-ups such as "Done" still have
+        the conversational context that existed before the reconnect.
+        """
+        try:
+            from services.ai_session_memory import (
+                get_ai_session_memory,
+            )
+
+            memory = get_ai_session_memory()
+            messages = memory.get_openai_messages(
+                limit=20,
+                include_system=False,
+            )
+
+            restored = 0
+
+            for message in messages:
+                role = str(
+                    message.get(
+                        "role",
+                        "",
+                    )
+                ).strip().lower()
+
+                content = str(
+                    message.get(
+                        "content",
+                        "",
+                    )
+                ).strip()
+
+                if not content:
+                    continue
+
+                if role == "user":
+                    content_type = "input_text"
+                elif role == "assistant":
+                    content_type = "output_text"
+                else:
+                    continue
+
+                await connection.conversation.item.create(
+                    item={
+                        "type": "message",
+                        "role": role,
+                        "content": [
+                            {
+                                "type": content_type,
+                                "text": content,
+                            }
+                        ],
+                    }
+                )
+
+                restored += 1
+
+            if restored:
+                print(
+                    "[Realtime] Restored "
+                    f"{restored} conversation message(s)."
+                )
+
+        except Exception as error:
+            # Conversation restoration is best-effort. A damaged or
+            # incompatible local memory item must never prevent Voice from
+            # connecting and listening normally.
+            print(
+                "[Realtime] Conversation restore failed: "
+                f"{type(error).__name__}: {error}"
+            )
+
     async def _connect_and_run(
         self,
     ):
@@ -1857,6 +2038,13 @@ class RealtimeVoiceService:
 
             await connection.session.update(
                 session=self._session_configuration()
+            )
+
+            # A new WebSocket starts with an empty server-side conversation.
+            # Restore M12's bounded persistent session memory before accepting
+            # the next user turn so reconnects preserve conversational context.
+            await self._restore_session_memory(
+                connection
             )
 
             self._connected_event.set()
@@ -2471,19 +2659,7 @@ class RealtimeVoiceService:
                     # buffered audio keeps playing even after response.cancel.
                     if IS_ANDROID:
                         try:
-                            with self._android_audio_lock:
-                                device_id = (
-                                    self._android_speaker_device
-                                )
-                                sdl = self._android_sdl
-
-                            if (
-                                device_id
-                                and sdl is not None
-                            ):
-                                sdl.SDL_ClearQueuedAudio(
-                                    device_id
-                                )
+                            self._flush_android_speaker_audio()
 
                         except Exception as error:
                             print(
@@ -3727,10 +3903,9 @@ class RealtimeVoiceService:
         Android microphone capture using the platform AudioRecord API.
 
         Important:
-            The speaker still uses SDL2 on Android. Only microphone capture
-            is moved away from direct SDL2/ctypes calls because repeated
-            native capture-device access has produced intermittent SIGSEGV
-            crashes on Android.
+            Android microphone capture uses AudioRecord and Android speaker
+            playback uses AudioTrack. Keeping both paths on Android native
+            audio avoids tying continuous Voice to the paused SDL activity.
         """
         recorder = None
         recording_started = False
@@ -4057,27 +4232,169 @@ class RealtimeVoiceService:
                 self._android_audio_record = None
 
 
+    def _flush_android_speaker_audio(
+        self,
+    ):
+        """
+        Drop PCM already buffered by Android AudioTrack.
+
+        AudioTrack.flush() discards pending stream data after playback has
+        been paused. Resume play immediately so the worker can accept the
+        next Realtime response without reopening the device.
+        """
+        if not IS_ANDROID:
+            return
+
+        track = None
+
+        with self._android_audio_lock:
+            track = self._android_audio_track
+
+        if track is None:
+            return
+
+        try:
+            track.pause()
+        except Exception:
+            pass
+
+        try:
+            track.flush()
+        except Exception:
+            pass
+
+        try:
+            track.play()
+        except Exception:
+            pass
+
     def _android_speaker_worker(
         self,
     ):
-        device_id = 0
+        """
+        Android speaker playback using native AudioTrack.
+
+        SDL2 audio is tied to the Kivy/SDL activity lifecycle and can pause
+        when M12 moves to the background. AudioTrack is an Android platform
+        audio object and remains usable while M12's microphone foreground
+        service keeps the application active.
+        """
+        track = None
 
         try:
-            sdl, device_id = self._open_android_audio_device(
-                capture=False
+            from jnius import autoclass
+
+            AudioTrack = autoclass(
+                "android.media.AudioTrack"
+            )
+            AudioTrackBuilder = autoclass(
+                "android.media.AudioTrack$Builder"
+            )
+            AudioFormat = autoclass(
+                "android.media.AudioFormat"
+            )
+            AudioFormatBuilder = autoclass(
+                "android.media.AudioFormat$Builder"
+            )
+            AudioAttributes = autoclass(
+                "android.media.AudioAttributes"
+            )
+            AudioAttributesBuilder = autoclass(
+                "android.media.AudioAttributes$Builder"
             )
 
-            with self._android_audio_lock:
-                self._android_speaker_device = device_id
+            channel_config = int(
+                AudioFormat.CHANNEL_OUT_MONO
+            )
+            audio_format = int(
+                AudioFormat.ENCODING_PCM_16BIT
+            )
 
-            sdl.SDL_ClearQueuedAudio(device_id)
-            sdl.SDL_PauseAudioDevice(device_id, 0)
+            min_buffer = int(
+                AudioTrack.getMinBufferSize(
+                    SAMPLE_RATE,
+                    channel_config,
+                    audio_format,
+                )
+            )
 
-            max_queued_bytes = (
+            if min_buffer <= 0:
+                raise RuntimeError(
+                    "Android AudioTrack does not support "
+                    "24 kHz mono PCM16 output."
+                )
+
+            buffer_size = max(
+                min_buffer * 2,
                 SAMPLE_RATE
                 * CHANNELS
                 * SAMPLE_WIDTH
-                * 2
+                // 2,
+            )
+
+            attributes = (
+                AudioAttributesBuilder()
+                .setUsage(
+                    int(
+                        AudioAttributes.USAGE_VOICE_COMMUNICATION
+                    )
+                )
+                .setContentType(
+                    int(
+                        AudioAttributes.CONTENT_TYPE_SPEECH
+                    )
+                )
+                .build()
+            )
+
+            output_format = (
+                AudioFormatBuilder()
+                .setEncoding(
+                    audio_format
+                )
+                .setSampleRate(
+                    SAMPLE_RATE
+                )
+                .setChannelMask(
+                    channel_config
+                )
+                .build()
+            )
+
+            track = (
+                AudioTrackBuilder()
+                .setAudioAttributes(
+                    attributes
+                )
+                .setAudioFormat(
+                    output_format
+                )
+                .setBufferSizeInBytes(
+                    buffer_size
+                )
+                .setTransferMode(
+                    int(
+                        AudioTrack.MODE_STREAM
+                    )
+                )
+                .build()
+            )
+
+            if int(track.getState()) != int(
+                AudioTrack.STATE_INITIALIZED
+            ):
+                raise RuntimeError(
+                    "Android AudioTrack did not initialize."
+                )
+
+            with self._android_audio_lock:
+                self._android_audio_track = track
+                self._android_speaker_device = 0
+
+            track.play()
+
+            print(
+                "[Realtime] Android AudioTrack speaker started."
             )
 
             while (
@@ -4097,32 +4414,39 @@ class RealtimeVoiceService:
                 if not audio_bytes:
                     continue
 
+                audio_buffer = bytearray(
+                    audio_bytes
+                )
+
+                offset = 0
+                total = len(
+                    audio_buffer
+                )
+
                 while (
-                    int(
-                        sdl.SDL_GetQueuedAudioSize(
-                            device_id
-                        )
-                    ) > max_queued_bytes
+                    offset < total
                     and not self._stop_event.is_set()
                     and self._conversation_active.is_set()
                 ):
-                    time.sleep(0.01)
+                    written = int(
+                        track.write(
+                            audio_buffer,
+                            offset,
+                            total - offset,
+                        )
+                    )
 
-                buffer = ctypes.create_string_buffer(
-                    audio_bytes,
-                    len(audio_bytes),
-                )
+                    if written > 0:
+                        offset += written
+                        continue
 
-                result = sdl.SDL_QueueAudio(
-                    device_id,
-                    buffer,
-                    len(audio_bytes),
-                )
+                    if written == 0:
+                        time.sleep(0.005)
+                        continue
 
-                if result != 0:
                     raise RuntimeError(
-                        "SDL2 speaker queue failed: "
-                        + self._android_sdl_error(sdl)
+                        "Android AudioTrack write failed "
+                        f"with code {written}."
                     )
 
         except Exception as error:
@@ -4131,37 +4455,37 @@ class RealtimeVoiceService:
                 and not self._stop_event.is_set()
             ):
                 self._report_error(
-                    "Realtime Android speaker failed",
+                    "Realtime Android AudioTrack speaker failed",
                     error,
                 )
 
         finally:
-            if device_id and self._android_sdl is not None:
+            if track is not None:
                 try:
-                    self._android_sdl.SDL_ClearQueuedAudio(
-                        device_id
-                    )
+                    track.pause()
                 except Exception:
                     pass
 
                 try:
-                    self._android_sdl.SDL_PauseAudioDevice(
-                        device_id,
-                        1,
-                    )
+                    track.flush()
                 except Exception:
                     pass
 
                 try:
-                    self._android_sdl.SDL_CloseAudioDevice(
-                        device_id
-                    )
+                    track.stop()
+                except Exception:
+                    pass
+
+                try:
+                    track.release()
                 except Exception:
                     pass
 
             with self._android_audio_lock:
-                if self._android_speaker_device == device_id:
-                    self._android_speaker_device = 0
+                if self._android_audio_track is track:
+                    self._android_audio_track = None
+
+                self._android_speaker_device = 0
 
     @staticmethod
     def _parse_pactl_short_stream_ids(output, sample_marker):
