@@ -1,21 +1,15 @@
 import re
 from typing import Any
-
 from services.skills.activity_context import ActivityContext
 from services.skills.base_skill import BaseSkill, SkillResult
-
-
 class TimerSkill(BaseSkill):
     """
     Voice control for the existing M12OS TimerScreen.
-
     This skill uses TimerScreen as the only timer engine.
     It does not maintain a second countdown.
     """
-
     name = "timer"
     priority = 2
-
     OPEN = {
         "open timer",
         "show timer",
@@ -25,14 +19,12 @@ class TimerSkill(BaseSkill):
         "покажи таймер",
         "таймер",
     }
-
     PAUSE = {
         "pause timer",
         "pause the timer",
         "поставь таймер на паузу",
         "приостанови таймер",
     }
-
     RESUME = {
         "resume timer",
         "resume the timer",
@@ -41,7 +33,6 @@ class TimerSkill(BaseSkill):
         "продолжи таймер",
         "возобнови таймер",
     }
-
     STOP = {
         "stop timer",
         "stop the timer",
@@ -49,7 +40,6 @@ class TimerSkill(BaseSkill):
         "останови таймер",
         "отмени таймер",
     }
-
     RESET = {
         "reset timer",
         "reset the timer",
@@ -57,7 +47,6 @@ class TimerSkill(BaseSkill):
         "сбрось таймер",
         "обнули таймер",
     }
-
     STATUS = {
         "how much time is left",
         "how much time left",
@@ -95,7 +84,6 @@ class TimerSkill(BaseSkill):
         "сколько еще будет идти таймер",
         "сколько ещё будет идти таймер",
     }
-
     RUNNING_STATUS = {
         "is timer running",
         "is the timer running",
@@ -110,7 +98,6 @@ class TimerSkill(BaseSkill):
         "таймер на паузе",
         "таймер приостановлен",
     }
-
     ACTIVE_PAUSE = {
         "pause",
         "pause it",
@@ -119,7 +106,6 @@ class TimerSkill(BaseSkill):
         "приостанови",
         "поставь на паузу",
     }
-
     ACTIVE_RESUME = {
         "resume",
         "resume it",
@@ -128,7 +114,6 @@ class TimerSkill(BaseSkill):
         "продолжи",
         "возобнови",
     }
-
     ACTIVE_STOP = {
         "stop it",
         "stopit",
@@ -139,14 +124,12 @@ class TimerSkill(BaseSkill):
         "останови",
         "отмени",
     }
-
     ACTIVE_RESET = {
         "reset it",
         "clear it",
         "сбрось",
         "обнули",
     }
-
     START_PREFIXES = (
         "set timer",
         "set a timer",
@@ -158,7 +141,6 @@ class TimerSkill(BaseSkill):
         "установи таймер",
         "запусти таймер",
     )
-
     NUMBER_WORDS = {
         "zero": 0,
         "one": 1,
@@ -171,7 +153,6 @@ class TimerSkill(BaseSkill):
         "eight": 8,
         "nine": 9,
         "ten": 10,
-
         "ноль": 0,
         "одну": 1,
         "один": 1,
@@ -187,19 +168,17 @@ class TimerSkill(BaseSkill):
         "девять": 9,
         "десять": 10,
     }
-
     def can_handle(
         self,
         message: str,
         context: Any,
     ) -> float:
+        if self._structured_timer_command(message) is not None:
+            return 1.0
         text = self._normalize(message)
-
         if not text:
             return 0.0
-
         activity = ActivityContext.instance().current()
-
         if activity == "timer":
             if (
                 text in self.ACTIVE_PAUSE
@@ -210,7 +189,6 @@ class TimerSkill(BaseSkill):
                 or text in self.RUNNING_STATUS
             ):
                 return 1.0
-
         if (
             text in self.OPEN
             or text in self.PAUSE
@@ -221,29 +199,24 @@ class TimerSkill(BaseSkill):
             or text in self.RUNNING_STATUS
         ):
             return 1.0
-
         if text.startswith(self.START_PREFIXES):
             return 1.0
-
         if "timer" in text or "таймер" in text:
             return 0.99
-
         return 0.0
-
     def handle(
         self,
         message: str,
         context: Any,
     ) -> SkillResult:
+        structured = self._structured_timer_command(message)
         text = self._normalize(message)
         russian = self._is_russian(text)
-
         if text in self.OPEN:
             opened, _ = self._get_screen(
                 context=context,
                 open_screen=True,
             )
-
             return self._simple_result(
                 success=opened,
                 success_answer=(
@@ -258,12 +231,10 @@ class TimerSkill(BaseSkill):
                 ),
                 action="open_timer",
             )
-
         available, screen = self._get_screen(
             context=context,
             open_screen=False,
         )
-
         if not available:
             return SkillResult(
                 handled=True,
@@ -275,11 +246,9 @@ class TimerSkill(BaseSkill):
                 confidence=1.0,
                 action="timer_error",
             )
-
         if text in self.PAUSE or text in self.ACTIVE_PAUSE:
             screen.stop(None)
             ActivityContext.instance().set("timer")
-
             return SkillResult(
                 handled=True,
                 answer=(
@@ -294,7 +263,6 @@ class TimerSkill(BaseSkill):
                     "running": bool(screen.running),
                 },
             )
-
         if text in self.RESUME or text in self.ACTIVE_RESUME:
             if int(screen.remaining) <= 0:
                 answer = (
@@ -302,7 +270,6 @@ class TimerSkill(BaseSkill):
                     if russian
                     else "No timer is set."
                 )
-
                 return SkillResult(
                     handled=True,
                     answer=answer,
@@ -310,10 +277,8 @@ class TimerSkill(BaseSkill):
                     action="resume_timer",
                     data={"resumed": False},
                 )
-
             screen.start(None)
             ActivityContext.instance().set("timer")
-
             return SkillResult(
                 handled=True,
                 answer=(
@@ -328,11 +293,9 @@ class TimerSkill(BaseSkill):
                     "running": bool(screen.running),
                 },
             )
-
         if text in self.STOP or text in self.ACTIVE_STOP:
             screen.stop(None)
             ActivityContext.instance().set("timer")
-
             return SkillResult(
                 handled=True,
                 answer=(
@@ -347,11 +310,9 @@ class TimerSkill(BaseSkill):
                     "running": bool(screen.running),
                 },
             )
-
         if text in self.RESET or text in self.ACTIVE_RESET:
             screen.reset(None)
             ActivityContext.instance().clear()
-
             return SkillResult(
                 handled=True,
                 answer=(
@@ -366,11 +327,9 @@ class TimerSkill(BaseSkill):
                     "running": bool(screen.running),
                 },
             )
-
         if text in self.RUNNING_STATUS:
             remaining = int(screen.remaining)
             running = bool(screen.running)
-
             if running:
                 answer = (
                     "Таймер работает."
@@ -389,7 +348,6 @@ class TimerSkill(BaseSkill):
                     if russian
                     else "The timer is not running."
                 )
-
             return SkillResult(
                 handled=True,
                 answer=answer,
@@ -400,10 +358,8 @@ class TimerSkill(BaseSkill):
                     "running": running,
                 },
             )
-
         if text in self.STATUS:
             remaining = int(screen.remaining)
-
             if (
                 remaining <= 0
                 and not screen.running
@@ -422,12 +378,10 @@ class TimerSkill(BaseSkill):
                         "running": False,
                     },
                 )
-
             formatted = self._format_duration(
                 seconds=remaining,
                 russian=russian,
             )
-
             return SkillResult(
                 handled=True,
                 answer=(
@@ -442,9 +396,18 @@ class TimerSkill(BaseSkill):
                     "running": bool(screen.running),
                 },
             )
-
-        duration = self._parse_duration(text)
-
+        if structured is not None and structured[0] == "invalid":
+            return SkillResult(
+                handled=True,
+                answer="Invalid timer command.",
+                confidence=1.0,
+                action="timer_error",
+            )
+        duration = (
+            structured[1]
+            if structured is not None
+            else self._parse_duration(text)
+        )
         if duration is None or duration <= 0:
             return SkillResult(
                 handled=True,
@@ -459,20 +422,16 @@ class TimerSkill(BaseSkill):
                 confidence=1.0,
                 action="timer_needs_duration",
             )
-
         started = self._set_timer(
             screen=screen,
             total_seconds=duration,
         )
-
         if started:
             ActivityContext.instance().set("timer")
-
         formatted = self._format_duration(
             seconds=duration,
             russian=russian,
         )
-
         return SkillResult(
             handled=True,
             answer=(
@@ -498,6 +457,27 @@ class TimerSkill(BaseSkill):
                 ),
             },
         )
+    @staticmethod
+    def _structured_timer_command(message: str):
+        """Decode realtime timer actions without converting seconds to minutes."""
+        import json
+        raw = str(message).strip()
+        prefix = "__M12_TIMER__:"
+        if not raw.upper().startswith(prefix):
+            return None
+        try:
+            payload = json.loads(raw[len(prefix):])
+            if not isinstance(payload, dict):
+                return ("invalid", None)
+            action = str(payload.get("action", "")).strip().lower()
+            if action == "start":
+                seconds = payload.get("seconds")
+                if type(seconds) is not int or not 1 <= seconds <= 86399:
+                    return ("invalid", None)
+                return ("start", seconds)
+            return ("invalid", None)
+        except (ValueError, TypeError):
+            return ("invalid", None)
 
     @staticmethod
     def _normalize(message: str) -> str:
@@ -514,7 +494,6 @@ class TimerSkill(BaseSkill):
             text,
         )
         return " ".join(text.split())
-
     @staticmethod
     def _is_russian(text: str) -> bool:
         return bool(
@@ -524,14 +503,12 @@ class TimerSkill(BaseSkill):
                 re.IGNORECASE,
             )
         )
-
     @classmethod
     def _parse_duration(
         cls,
         text: str,
     ) -> int | None:
         value = text
-
         phrase_replacements = (
             (
                 r"\bone and a half hours?\b",
@@ -582,7 +559,6 @@ class TimerSkill(BaseSkill):
                 "15 минут",
             ),
         )
-
         for pattern, replacement in phrase_replacements:
             value = re.sub(
                 pattern,
@@ -590,7 +566,6 @@ class TimerSkill(BaseSkill):
                 value,
                 flags=re.IGNORECASE,
             )
-
         for word, number in cls.NUMBER_WORDS.items():
             value = re.sub(
                 rf"\b{re.escape(word)}\b",
@@ -598,10 +573,8 @@ class TimerSkill(BaseSkill):
                 value,
                 flags=re.IGNORECASE,
             )
-
         total = 0
         found = False
-
         patterns = (
             (
                 r"(\d+(?:\.\d+)?)\s*"
@@ -619,7 +592,6 @@ class TimerSkill(BaseSkill):
                 1,
             ),
         )
-
         for pattern, multiplier in patterns:
             for match in re.finditer(
                 pattern,
@@ -633,15 +605,12 @@ class TimerSkill(BaseSkill):
                     )
                 )
                 found = True
-
         if found:
             return total
-
         match = re.search(
             r"\b(\d+)\b",
             value,
         )
-
         if (
             match
             and (
@@ -650,9 +619,7 @@ class TimerSkill(BaseSkill):
             )
         ):
             return int(match.group(1)) * 60
-
         return None
-
     @staticmethod
     def _get_screen(
         context: Any,
@@ -660,29 +627,24 @@ class TimerSkill(BaseSkill):
     ) -> tuple[bool, Any]:
         if context is None:
             return False, None
-
         if open_screen:
             opener = getattr(
                 context,
                 "open_screen",
                 None,
             )
-
             if (
                 not callable(opener)
                 or not opener("timer")
             ):
                 return False, None
-
         getter = getattr(
             context,
             "get_screen",
             None,
         )
-
         if not callable(getter):
             return False, None
-
         try:
             screen = getter("timer")
         except Exception as error:
@@ -691,7 +653,6 @@ class TimerSkill(BaseSkill):
                 f"{type(error).__name__}: {error}"
             )
             return False, None
-
         required = (
             "hours_wheel",
             "minutes_wheel",
@@ -704,7 +665,6 @@ class TimerSkill(BaseSkill):
             "reset",
             "update_display",
         )
-
         if not all(
             hasattr(screen, name)
             for name in required
@@ -714,9 +674,7 @@ class TimerSkill(BaseSkill):
                 "match the expected M12OS interface."
             )
             return False, None
-
         return True, screen
-
     @staticmethod
     def _set_timer(
         screen: Any,
@@ -726,7 +684,6 @@ class TimerSkill(BaseSkill):
             1,
             int(total_seconds),
         )
-
         hours, remainder = divmod(
             total,
             3600,
@@ -735,43 +692,36 @@ class TimerSkill(BaseSkill):
             remainder,
             60,
         )
-
         if hours > 23:
             return False
-
         try:
             # Stop the previous timer without changing its duration.
             screen.stop(None)
-
             # Set the visible wheels.
             screen.hours_wheel.value = hours
             screen.minutes_wheel.value = minutes
             screen.seconds_wheel.value = seconds
-
             screen.hours_wheel.update_labels()
             screen.minutes_wheel.update_labels()
             screen.seconds_wheel.update_labels()
-
             # Replace the previous countdown completely.
             screen.remaining = total
             screen.original_seconds = total
             screen.running = False
-
+            # The AI duration is authoritative; do not re-read stale wheel edits.
+            screen._selection_changed = False
             screen.update_display()
             screen.start(None)
-
             return (
                 bool(screen.running)
                 and int(screen.remaining) == total
             )
-
         except Exception as error:
             print(
                 "TimerSkill start error: "
                 f"{type(error).__name__}: {error}"
             )
             return False
-
     @staticmethod
     def _format_duration(
         seconds: int,
@@ -781,7 +731,6 @@ class TimerSkill(BaseSkill):
             0,
             int(seconds),
         )
-
         hours, remainder = divmod(
             total,
             3600,
@@ -790,9 +739,7 @@ class TimerSkill(BaseSkill):
             remainder,
             60,
         )
-
         parts = []
-
         if hours:
             parts.append(
                 f"{hours} "
@@ -806,7 +753,6 @@ class TimerSkill(BaseSkill):
                     )
                 )
             )
-
         if minutes:
             parts.append(
                 f"{minutes} "
@@ -820,7 +766,6 @@ class TimerSkill(BaseSkill):
                     )
                 )
             )
-
         if secs or not parts:
             parts.append(
                 f"{secs} "
@@ -834,9 +779,7 @@ class TimerSkill(BaseSkill):
                     )
                 )
             )
-
         return " ".join(parts)
-
     @staticmethod
     def _simple_result(
         success: bool,
