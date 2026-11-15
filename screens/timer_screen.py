@@ -81,7 +81,7 @@ def timer_time_font():
 
 
 class NumberWheel(BoxLayout):
-    def __init__(self, title, value=0, minimum=0, maximum=59, **kwargs):
+    def __init__(self, title, value=0, minimum=0, maximum=59, on_change=None, **kwargs):
         super().__init__(
             orientation="vertical",
             spacing=spacing_size(),
@@ -89,6 +89,7 @@ class NumberWheel(BoxLayout):
         )
 
         self.title = title
+        self.on_change = on_change
         self.value = value
         self.minimum = minimum
         self.maximum = maximum
@@ -155,6 +156,8 @@ class NumberWheel(BoxLayout):
             self.value = self.maximum
 
         self.update_labels()
+        if self.on_change is not None:
+            self.on_change()
 
     def update_labels(self):
         up = self.value + 1
@@ -182,6 +185,7 @@ class TimerScreen(Screen):
         self._finished_notified = False
         self._finish_sound = None
         self._deadline = None
+        self._selection_changed = False
 
         root = BoxLayout(
             orientation="vertical",
@@ -202,9 +206,9 @@ class TimerScreen(Screen):
             size_hint=(1, 0.36),
         )
 
-        self.hours_wheel = NumberWheel("Hours", value=0, minimum=0, maximum=23)
-        self.minutes_wheel = NumberWheel("Minutes", value=5, minimum=0, maximum=59)
-        self.seconds_wheel = NumberWheel("Seconds", value=0, minimum=0, maximum=59)
+        self.hours_wheel = NumberWheel("Hours", value=0, minimum=0, maximum=23, on_change=self.on_duration_changed)
+        self.minutes_wheel = NumberWheel("Minutes", value=5, minimum=0, maximum=59, on_change=self.on_duration_changed)
+        self.seconds_wheel = NumberWheel("Seconds", value=0, minimum=0, maximum=59, on_change=self.on_duration_changed)
 
         wheels.add_widget(self.hours_wheel)
         wheels.add_widget(self.minutes_wheel)
@@ -302,8 +306,20 @@ class TimerScreen(Screen):
             self.seconds_wheel.value
         )
 
+    def on_duration_changed(self):
+        """A wheel edit replaces the previous duration, even after Stop."""
+        self._selection_changed = True
+        self.running = False
+        self._deadline = None
+        self._finished_notified = False
+        self.remaining = self.read_seconds_from_wheels()
+        self.original_seconds = self.remaining
+        self._cancel_android_alarm()
+        self.status_label.text = "Ready"
+        self.update_display()
+
     def start(self, instance):
-        if self.remaining <= 0:
+        if self._selection_changed or self.remaining <= 0:
             self.remaining = self.read_seconds_from_wheels()
             self.original_seconds = self.remaining
 
@@ -312,6 +328,7 @@ class TimerScreen(Screen):
             log.warning("Timer: start pressed with zero time")
             return
 
+        self._selection_changed = False
         self._finished_notified = False
         self.running = True
 
@@ -351,10 +368,9 @@ class TimerScreen(Screen):
         self._deadline = None
         self._cancel_android_alarm()
         self._finished_notified = False
-        self.remaining = (
-            self.original_seconds
-            or self.read_seconds_from_wheels()
-        )
+        self._selection_changed = False
+        self.original_seconds = self.read_seconds_from_wheels()
+        self.remaining = self.original_seconds
         self.status_label.text = "Ready"
         log.info("Timer: reset")
         self.update_display()
@@ -657,7 +673,7 @@ class TimerScreen(Screen):
     def update_display(self):
         # When the timer has completed, show true 00:00:00 rather than
         # falling back to the wheel values.
-        if self.original_seconds > 0 and self.remaining <= 0:
+        if self.original_seconds > 0 and self.remaining <= 0 and not self._selection_changed:
             total = 0
         else:
             total = (
