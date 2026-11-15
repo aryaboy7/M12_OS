@@ -2358,8 +2358,10 @@ class RealtimeVoiceService:
                     "name": "control_timer",
                     "description": (
                         "Control the existing M12 Timer. Use this tool when the "
-                        "user asks to start/set, pause, resume, stop/cancel, or reset the countdown "
-                        "timer. For start, convert the requested duration to total "
+                        "user asks to start/set, pause, resume, stop/cancel, reset, "
+                        "or ask how much time remains on the countdown timer. "
+                        "Use action=status for remaining-time questions; report the "
+                        "actual result from the tool, never guess. For start, convert the requested duration to total "
                         "seconds yourself, regardless of the user's language."
                     ),
                     "parameters": {
@@ -2367,7 +2369,7 @@ class RealtimeVoiceService:
                         "properties": {
                             "action": {
                                 "type": "string",
-                                "enum": ["start", "pause", "resume", "stop", "reset"],
+                                "enum": ["start", "pause", "resume", "stop", "reset", "status"],
                             },
                             "seconds": {
                                 "type": "integer",
@@ -3313,7 +3315,7 @@ class RealtimeVoiceService:
             arguments.get("action", "")
         ).strip().lower()
 
-        if action not in {"start", "pause", "resume", "stop", "reset"}:
+        if action not in {"start", "pause", "resume", "stop", "reset", "status"}:
             return {
                 "ok": False,
                 "error": "Unsupported timer action.",
@@ -3384,6 +3386,12 @@ class RealtimeVoiceService:
 
         if action == "start":
             result["seconds"] = seconds
+        if action == "status":
+            result["remaining_time"] = answer
+            result["instruction"] = (
+                "Tell the user the remaining time exactly as returned in "
+                "remaining_time. Do not invent a duration."
+            )
 
         return result
 

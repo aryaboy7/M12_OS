@@ -61,6 +61,13 @@ public class ClockAlarmReceiver extends BroadcastReceiver {
             return;
         }
 
+        // A stale or incorrectly delivered PendingIntent must not ring a
+        // yearly birthday on a different calendar day.
+        if (!isValidRingDate(intent)) {
+            Log.w(TAG, "Ignoring alarm delivered on an invalid date");
+            return;
+        }
+
         acquireWakeLock(context);
 
         try {
@@ -71,6 +78,44 @@ public class ClockAlarmReceiver extends BroadcastReceiver {
         } catch (Exception error) {
             Log.e(TAG, "Clock alarm failed", error);
         }
+    }
+
+    /**
+     * Validate calendar restrictions before any notification or sound.
+     * A one-time alarm is scheduled for its exact date by AlarmManager;
+     * its intent does not currently include an explicit date field.
+     */
+    private boolean isValidRingDate(Intent intent) {
+        if (intent == null || !ACTION_RING.equals(intent.getAction())) {
+            return false;
+        }
+
+        String repeatMode = intent.getStringExtra("repeat_mode");
+        if (repeatMode == null) {
+            repeatMode = "once";
+        }
+        repeatMode = repeatMode.trim();
+
+        Calendar today = Calendar.getInstance();
+
+        if (!isBeforeUntil(today.getTime(),
+                intent.getStringExtra("until_date"))) {
+            return false;
+        }
+
+        if ("yearly".equals(repeatMode)) {
+            int month = intent.getIntExtra("yearly_month", 0);
+            int day = intent.getIntExtra("yearly_day", 0);
+            return month == today.get(Calendar.MONTH) + 1
+                    && day == today.get(Calendar.DAY_OF_MONTH);
+        }
+
+        if ("days".equals(repeatMode)) {
+            return dayIsAllowed(today, intent.getStringExtra("days"));
+        }
+
+        return "every_day".equals(repeatMode)
+                || "once".equals(repeatMode);
     }
 
     private void acquireWakeLock(Context context) {

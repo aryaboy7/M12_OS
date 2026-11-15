@@ -211,6 +211,8 @@ class TimerSkill(BaseSkill):
     ) -> SkillResult:
         structured = self._structured_timer_command(message)
         text = self._normalize(message)
+        if structured is not None and structured[0] == "status":
+            text = "how much time is left"
         russian = self._is_russian(text)
         if text in self.OPEN:
             opened, _ = self._get_screen(
@@ -475,6 +477,8 @@ class TimerSkill(BaseSkill):
                 if type(seconds) is not int or not 1 <= seconds <= 86399:
                     return ("invalid", None)
                 return ("start", seconds)
+            if action == "status":
+                return ("status", None)
             return ("invalid", None)
         except (ValueError, TypeError):
             return ("invalid", None)

@@ -179,7 +179,27 @@ class AlarmNotifier:
             days = alarm.get("days", [])
             return today_name in days
 
-        return True
+        if repeat_mode == "yearly":
+            try:
+                return (
+                    int(alarm.get("yearly_month", 0)) == now.month
+                    and int(alarm.get("yearly_day", 0)) == now.day
+                )
+            except (TypeError, ValueError):
+                return False
+
+        if repeat_mode == "once":
+            once_date = str(alarm.get("date", "")).strip()
+            if not once_date:
+                # Preserve existing undated one-time alarms.
+                return True
+            try:
+                return datetime.strptime(once_date, "%Y-%m-%d").date() == now.date()
+            except ValueError:
+                return False
+
+        # Never ring an alarm with an unknown repeat mode.
+        return False
 
     def check(self, dt):
         alarms = self.load_alarms()
