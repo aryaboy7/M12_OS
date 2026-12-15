@@ -1,0 +1,65 @@
+M12 OS — one-command release workflow
+======================================
+One-time installation:
+  cd ~/Documents/M12_OS
+  unzip -o ~/Downloads/M12_OS_One_Command_Release_v3.zip -d "$PWD"
+
+From the activated M12 OS virtual environment:
+  python tools/release.py
+
+It reads config/version.py and buildozer.spec. Both must match. For a future
+version, optionally use:
+  python tools/release.py --version X.Y.Z --notes "What changed"
+
+No hardcoded release version. It will:
+  1. Check the expected GitHub origin, current branch, auth and version.
+  2. Optionally update both source version declarations.
+  3. Select source files and run the full pytest suite in an isolated copy.
+  4. Automatically select Java 17 and already-installed stable SDK tools.
+     Apply android.skip_update=True in the temporary build only.
+  5. Reuse the native dependency distribution that successfully built v0.5.5
+     (python-for-android revision 7af1d132). A new upstream compile picked up
+     incompatible desktop SDL2 headers. Link only the original native platform
+     cache; keep the app source staging directory and APK isolated and fresh.
+     Use a restricted environment to avoid leaking shell credentials.
+  6. Make the cumulative code-only ZIP recognized by the existing App Update
+     screen. No data directories, local config, backups, or credentials in it.
+     The two built-in sounds are included in the APK only.
+  7. Verify the APK package, versionName, versionCode, ABI, existing signing
+     certificate and contents of private.tar against the approved source.
+     Buildozer's generated sitecustomize.py is accepted only when its SHA-256
+     exactly matches the installed Buildozer template; other unexpected
+     payload files are still refused.
+     Check the update ZIP and create SHA256SUMS.txt.
+  8. Ask for "PUBLISH X.Y.Z". Nothing is committed or pushed before this.
+  9. Commit only selected code/version/test/release files, verify committed
+     bytes, push the branch, and create a GitHub draft release.
+ 10. Download draft assets again and verify names, sizes and SHA-256 hashes.
+     Publish as Latest only when these checks succeed.
+
+Artifacts are retained under Downloads/M12_OS_vX.Y.Z/release-.../.
+No personal-data deletion or automatic git reset, force push, merge, or
+replacement of existing releases. A failed or cancelled build does not publish.
+If a failure occurs after commit/push or draft creation, inspect GitHub before
+retrying; the script refuses to overwrite existing releases/drafts. If --version
+was specified, changed version declarations remain as a local candidate.
+
+The APK is signed with the same existing Android debug certificate by design
+to preserve upgrade compatibility. It is not a new production signing setup.
+The GitHub ZIP is verified during publication; the legacy phone updater itself
+does not independently verify the checksum. In-app ZIP updates cannot add
+new Android Java/native manifest components; use the APK as an in-place upgrade
+where needed, never uninstall or clear data.
+
+The release verifier uses an explicit source and archive allowlist, including
+only known built-in assets, not arbitrary local JSON/config files. It stops on
+unexpected APK files or changed signing/SDK configuration. Review new built-in
+assets or package formats before expanding the allowlist. It cannot detect every
+possible secret embedded in code or remove any public historical Git data.
+
+Do not delete the repository's existing .buildozer directory. The workflow
+stops if the tested native dependency cache is missing or incompatible;
+upgrading native dependencies requires a separately validated toolchain.
+
+Preparation environment: 18 automated offline tests passed; actual Buildozer,
+Android phone and GitHub publishing on your Zorin machine must still be tested.

@@ -1,4 +1,7 @@
 from kivy.clock import Clock
+from kivy.core.window import Window
+from kivy.metrics import dp
+from kivy.utils import platform
 from kivy.uix.screenmanager import Screen
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
@@ -34,6 +37,11 @@ class UpdaterScreen(Screen):
             padding=padding_size(),
             spacing=spacing_size(),
         )
+        self.root_layout = root
+        self._insets_generation = 0
+        self._insets_active = False
+        self._status_generation = 0
+        self._apply_bottom_clearance(0)
 
         self.system_header = create_system_header(
             title="Updater",
@@ -44,10 +52,20 @@ class UpdaterScreen(Screen):
         root.add_widget(self.system_header)
 
         self.scroll = ScrollView(
-            size_hint=(1, 0.42),
+            size_hint=(1, 1),
             do_scroll_x=False,
             do_scroll_y=True,
+            bar_width=dp(6),
         )
+        # One scrolling viewport contains both the status and every action.
+        # A short display must never push a fixed action below the viewport.
+        self.update_content = BoxLayout(
+            orientation="vertical",
+            size_hint_y=None,
+            spacing=spacing_size(),
+            padding=(0, 0, 0, dp(12) if platform == "android" else 0),
+        )
+        self.update_content.bind(minimum_height=self.update_content.setter("height"))
 
         self.status = Label(
             text=(
@@ -66,64 +84,148 @@ class UpdaterScreen(Screen):
         )
 
         self.status.bind(
-            width=lambda inst, val: setattr(inst, "text_size", (val - padding_size(), None))
+            width=lambda inst, val: setattr(inst, "text_size", (max(1, val - 2 * padding_size()), None))
         )
 
         self.status.bind(
             texture_size=lambda inst, val: setattr(inst, "height", val[1] + padding_size())
         )
 
-        self.scroll.add_widget(self.status)
+        self.update_content.add_widget(self.status)
+        self.scroll.add_widget(self.update_content)
         root.add_widget(self.scroll)
 
         check_btn = Button(
             text="1. Check Latest Release",
             font_size=button_font(),
             size_hint=(1, None),
-            height=button_height(),
+            height=self._action_height(),
             background_normal="",
             background_color=(0.12, 0.20, 0.35, 1),
         )
         check_btn.bind(on_press=self.check_update)
-        root.add_widget(check_btn)
+        self.check_btn = check_btn
+        self.update_content.add_widget(check_btn)
 
         self.download_btn = Button(
             text="2. Download ZIP",
             font_size=button_font(),
             size_hint=(1, None),
-            height=button_height(),
+            height=self._action_height(),
             disabled=True,
             background_normal="",
             background_color=(0.10, 0.15, 0.25, 1),
         )
         self.download_btn.bind(on_press=self.download_update)
-        root.add_widget(self.download_btn)
+        self.update_content.add_widget(self.download_btn)
 
         self.install_btn = Button(
             text="3. Install ZIP",
             font_size=button_font(),
             size_hint=(1, None),
-            height=button_height(),
+            height=self._action_height(),
             disabled=True,
             background_normal="",
             background_color=(0.10, 0.15, 0.25, 1),
         )
         self.install_btn.bind(on_press=self.install_update)
-        root.add_widget(self.install_btn)
+        self.update_content.add_widget(self.install_btn)
 
         self.restart_btn = Button(
             text="4. Restart M12 OS",
             font_size=button_font(),
             size_hint=(1, None),
-            height=button_height(),
+            height=self._action_height(),
             disabled=True,
             background_normal="",
             background_color=(0.10, 0.15, 0.25, 1),
         )
         self.restart_btn.bind(on_press=self.restart_app)
-        root.add_widget(self.restart_btn)
+        self.update_content.add_widget(self.restart_btn)
 
         self.add_widget(root)
+
+    def _action_height(self):
+        if platform == "android":
+            return max(button_height(), dp(48), button_font() * 1.35)
+        return button_height()
+
+    def _apply_bottom_clearance(self, native_bottom):
+        pad = padding_size()
+        bottom = pad
+        if platform == "android":
+            # Keep a conservative fallback even if the system has already
+            # inset Kivy or native inset reporting is temporarily unavailable.
+            bottom = max(pad, dp(56), max(0, native_bottom) + dp(8))
+        self.root_layout.padding = (pad, pad, pad, bottom)
+
+    def on_enter(self, *args):
+        if platform == "android" and not self._insets_active:
+            self._insets_active = True
+            Window.bind(size=self._on_window_resize)
+            self._on_window_resize()
+        return super().on_enter(*args)
+
+    def on_leave(self, *args):
+        if self._insets_active:
+            self._insets_active = False
+            self._insets_generation += 1
+            Window.unbind(size=self._on_window_resize)
+        return super().on_leave(*args)
+
+    def _on_window_resize(self, *_args):
+        # A Fold posture/orientation change can change scaling and nav insets.
+        self._insets_generation += 1
+        generation = self._insets_generation
+        for button in (self.check_btn, self.download_btn,
+                       self.install_btn, self.restart_btn):
+            button.height = self._action_height()
+            button.font_size = button_font()
+        self.root_layout.spacing = spacing_size()
+        self.update_content.spacing = spacing_size()
+        self.status.font_size = text_font()
+        self.status.padding = (padding_size(), padding_size())
+        Clock.schedule_once(
+            lambda dt: self._refresh_android_insets(generation), 0.2
+        )
+
+    def _refresh_android_insets(self, generation):
+        if not self._insets_active or generation != self._insets_generation:
+            return
+        try:
+            from android.runnable import run_on_ui_thread
+            from jnius import autoclass
+
+            @run_on_ui_thread
+            def read_insets():
+                native_bottom = 0
+                try:
+                    activity = autoclass("org.kivy.android.PythonActivity").mActivity
+                    decor = activity.getWindow().getDecorView()
+                    insets = decor.getRootWindowInsets()
+                    sdk = autoclass("android.os.Build$VERSION").SDK_INT
+                    if insets is not None:
+                        if sdk >= 30:
+                            types = autoclass("android.view.WindowInsets$Type")
+                            native_bottom = int(insets.getInsetsIgnoringVisibility(
+                                types.navigationBars()
+                            ).bottom)
+                        else:
+                            native_bottom = int(insets.getStableInsetBottom())
+                except Exception:
+                    # Older or temporarily detached Android views can fail.
+                    pass
+                Clock.schedule_once(
+                    lambda dt: self._accept_android_insets(generation, native_bottom),
+                    0,
+                )
+            read_insets()
+        except Exception:
+            self._accept_android_insets(generation, 0)
+
+    def _accept_android_insets(self, generation, native_bottom):
+        if self._insets_active and generation == self._insets_generation:
+            self._apply_bottom_clearance(native_bottom)
 
     def get_system_status_text(self):
         if (
@@ -142,9 +244,18 @@ class UpdaterScreen(Screen):
 
         return "WiFi"
 
-    def set_status(self, text):
+    def set_status(self, text, show_restart=False):
         self.status.text = text
-        Clock.schedule_once(lambda dt: setattr(self.scroll, "scroll_y", 1), 0.05)
+        self._status_generation += 1
+        generation = self._status_generation
+
+        def reveal(dt):
+            if generation == self._status_generation:
+                # Restart is the final item, so anchoring the viewport to the
+                # bottom exposes it even when the status text fills a screen.
+                self.scroll.scroll_y = 0 if show_restart else 1
+
+        Clock.schedule_once(reveal, 0.1)
 
     def check_update(self, instance):
         self.set_status("Checking latest GitHub Release...")
@@ -252,7 +363,8 @@ class UpdaterScreen(Screen):
                 f"Files copied: {result.get('files_copied')}\n"
                 f"Files skipped: {result.get('files_skipped')}\n\n"
                 "Backup created.\n\n"
-                "Press Restart M12 OS."
+                "Press Restart M12 OS.",
+                show_restart=True,
             )
 
             self.restart_btn.disabled = False
