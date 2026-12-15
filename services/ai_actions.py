@@ -55,7 +55,7 @@ class AIActions:
         if not command:
             return False, ""
 
-        if command in cls.STOP_LISTENING_COMMANDS:
+        if cls.is_stop_voice_command(command):
             return cls.stop_listening_and_go_back(ai_screen)
 
         if command in cls.BACK_COMMANDS:
@@ -160,17 +160,13 @@ class AIActions:
 
         return True, f"Opening {cls.display_name(target_screen)}..."
 
+    @classmethod
+    def is_stop_voice_command(cls, message):
+        return cls.remove_polite_words(message) in cls.STOP_LISTENING_COMMANDS
+
     @staticmethod
     def stop_voice(ai_screen):
-        ai_screen.continuous_voice = False
-
-        voice_btn = getattr(ai_screen, "voice_btn", None)
-        if voice_btn is not None:
-            voice_btn.text = "Voice"
-
-        voice_status = getattr(ai_screen, "voice_status", None)
-        if voice_status is not None:
-            voice_status.text = "Voice ready"
+        ai_screen.stop_realtime_voice()
 
     @staticmethod
     def change_screen(manager, target_screen):

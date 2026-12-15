@@ -175,6 +175,8 @@ class AIScreen(Screen):
         self.voice_service = None
         self.realtime_voice_service = None
         self.realtime_voice_active = False
+        self.realtime_voice_connecting = False
+        self._voice_generation = 0
         self.realtime_answer_active = False
         self.realtime_answer_text = ""
         self.realtime_local_speech_active = False
@@ -2761,7 +2763,10 @@ class AIScreen(Screen):
             control_mode
         )
 
-        if target_control and self.realtime_voice_active:
+        if target_control != self.control_mode and (
+            self.realtime_voice_service is not None or self.continuous_voice
+            or self.voice_is_busy or self.speech_is_busy
+        ):
             self.stop_realtime_voice()
 
         self.control_mode = target_control
@@ -2770,7 +2775,9 @@ class AIScreen(Screen):
         if self.voice_service is not None:
             self.voice_service.stop_speaking()
 
-        self.voice_btn.text = "Voice"
+        self.voice_btn.text = "Stop Voice" if (
+            self.realtime_voice_active or self.realtime_voice_connecting
+        ) else "Voice"
         self.update_mode_button()
 
         if not announce:
@@ -3108,11 +3115,11 @@ class AIScreen(Screen):
             0.05,
         )
 
-        if self.realtime_voice_active:
+        if self.realtime_voice_connecting:
             self.voice_btn.text = "Stop Voice"
-            self.voice_status.text = (
-                "Realtime connected — listening"
-            )
+        elif self.realtime_voice_active:
+            self.voice_btn.text = "Stop Voice"
+            self.voice_status.text = "Realtime connected — listening"
         elif not self.continuous_voice:
             self.voice_btn.text = "Voice"
             self.voice_status.text = "AI Mode"
@@ -3120,121 +3127,84 @@ class AIScreen(Screen):
     # -------------------------------------------------------------
     # Voice recognition
     # -------------------------------------------------------------
-    def start_voice_input(
-        self,
-        instance=None,
-    ):
-        """
-        AI Mode uses Realtime speech-to-speech.
-        Control Mode uses the existing command recorder.
-        """
-        if self.control_mode:
-            self.start_control_voice_input(
-                instance
-            )
-            return
-
-        if self.realtime_voice_active:
+    def start_voice_input(self, instance=None):
+        # Stop is available during connection, recording, thinking and speech.
+        if (self.realtime_voice_active or self.realtime_voice_connecting
+                or self.realtime_typed_request_active or self.continuous_voice
+                or self.voice_is_busy or self.speech_is_busy):
             self.stop_realtime_voice()
             return
+        if self.control_mode:
+            self.start_control_voice_input(instance)
+        else:
+            self.start_realtime_voice()
 
-        self.start_realtime_voice()
+    def _schedule_voice_callback(self, callback, delay=0, generation=None):
+        generation = self._voice_generation if generation is None else generation
+        def guarded(dt):
+            if generation == self._voice_generation:
+                callback(dt)
+        return Clock.schedule_once(guarded, delay)
 
-    def start_realtime_voice(
-        self,
-    ):
-        if self.realtime_voice_active:
+    def _get_realtime_service(self):
+        # Construct on Kivy's main thread so a worker cannot attach a new
+        # service after Stop has retired the old one.
+        if self.realtime_voice_service is None:
+            generation = self._voice_generation
+            def guarded(callback):
+                def dispatch(*args):
+                    self._schedule_voice_callback(
+                        lambda dt: callback(*args), generation=generation)
+                return dispatch
+            self.realtime_voice_service = RealtimeVoiceService(
+                on_status=guarded(self._apply_realtime_status),
+                on_user_transcript=guarded(self._apply_realtime_user_transcript),
+                on_text_delta=guarded(self._apply_realtime_text_delta),
+                on_text_done=guarded(self._apply_realtime_text_done),
+                on_speech_started=guarded(lambda: setattr(
+                    self.voice_status, "text", "Listening...")),
+                on_speech_stopped=guarded(lambda: setattr(
+                    self.voice_status, "text", "Thinking...")),
+                on_local_request=lambda transcript: self.on_realtime_local_request(
+                    transcript, generation=generation),
+                on_local_answer=guarded(self._apply_realtime_local_answer),
+                on_local_speech_done=guarded(self._finish_realtime_local_answer),
+                on_error=guarded(self._finish_realtime_error),
+            )
+        return self.realtime_voice_service
+
+    def start_realtime_voice(self):
+        if self.realtime_voice_active or self.realtime_voice_connecting:
             return
-
-        self.voice_btn.text = "Connecting..."
-        self.voice_status.text = (
-            "Connecting Realtime voice..."
-        )
+        self.realtime_voice_connecting = True
+        self.voice_btn.text = "Stop Voice"
+        self.voice_status.text = "Connecting Realtime voice..."
         self.set_controls_enabled(False)
-        self.mode_btn.disabled = False
-        self.language_btn.disabled = False
-        self.voice_btn.disabled = False
-
-        threading.Thread(
-            target=self._start_realtime_worker,
-            daemon=True,
-        ).start()
-
-    def _start_realtime_worker(
-        self,
-    ):
         try:
-            if self.realtime_voice_service is None:
-                self.realtime_voice_service = (
-                    RealtimeVoiceService(
-                        on_status=(
-                            self.on_realtime_status
-                        ),
-                        on_user_transcript=(
-                            self.on_realtime_user_transcript
-                        ),
-                        on_text_delta=(
-                            self.on_realtime_text_delta
-                        ),
-                        on_text_done=(
-                            self.on_realtime_text_done
-                        ),
-                        on_speech_started=(
-                            self.on_realtime_speech_started
-                        ),
-                        on_speech_stopped=(
-                            self.on_realtime_speech_stopped
-                        ),
-                        on_local_request=(
-                            self.on_realtime_local_request
-                        ),
-                        on_local_answer=(
-                            self.on_realtime_local_answer
-                        ),
-                        on_local_speech_done=(
-                            self.on_realtime_local_speech_done
-                        ),
-                        on_error=(
-                            self.on_realtime_error
-                        ),
-                    )
-                )
-
-            self.realtime_voice_service.language = (
-                self.voice_language
-            )
-
-            self.realtime_voice_service.start_conversation(
-                timeout=20.0
-            )
-
-            Clock.schedule_once(
-                self._finish_realtime_started,
-                0,
-            )
-
+            service = self._get_realtime_service()
+            service.language = self.voice_language
         except Exception as error:
-            # Python clears the exception variable after leaving an
-            # except block. Save the message before scheduling the
-            # Kivy callback so the delayed lambda cannot raise NameError.
-            error_message = (
-                f"{type(error).__name__}: "
-                f"{error}"
-            )
+            self._finish_realtime_error(f"{type(error).__name__}: {error}")
+            return
+        threading.Thread(target=self._start_realtime_worker,
+                         args=(service, self._voice_generation), daemon=True).start()
 
-            Clock.schedule_once(
-                lambda dt, message=error_message: (
-                    self._finish_realtime_error(
-                        message
-                    )
-                ),
-                0,
-            )
+    def _start_realtime_worker(self, service, generation):
+        try:
+            if not service.start_conversation(timeout=20.0):
+                return
+            self._schedule_voice_callback(
+                self._finish_realtime_started, generation=generation)
+        except Exception as error:
+            message = f"{type(error).__name__}: {error}"
+            self._schedule_voice_callback(
+                lambda dt: self._finish_realtime_error(message), generation=generation)
 
     def _finish_realtime_started(
         self,
         dt=0,
     ):
+        self.realtime_voice_connecting = False
         self.realtime_voice_active = True
         self.continuous_voice = False
         self.voice_btn.text = "Stop Voice"
@@ -3244,73 +3214,51 @@ class AIScreen(Screen):
         self.set_controls_enabled(True)
         self.voice_btn.text = "Stop Voice"
 
-    def stop_realtime_voice(
-        self,
-    ):
-        """
-        Stop all AI voice activity immediately.
+    def stop_realtime_voice(self):
+        """One full Stop Voice path for Realtime, Control Mode and legacy TTS."""
+        self._voice_generation += 1
+        service, self.realtime_voice_service = self.realtime_voice_service, None
+        local, self.voice_service = self.voice_service, None
+        speech_queue, self.speech_queue = self.speech_queue, None
 
-        This stops both speech paths used by the AI screen:
-            - OpenAI Realtime PCM playback
-            - Local VoiceService TTS used by local skills
-        """
-        service = self.realtime_voice_service
-
+        self.realtime_voice_connecting = False
         self.realtime_voice_active = False
         self.realtime_answer_active = False
         self.realtime_answer_text = ""
         self.realtime_local_speech_active = False
         self.realtime_typed_request_active = False
         self.ai_is_busy = False
-
-        # Contacts and other local skills are spoken through VoiceService,
-        # so stopping Realtime alone is not enough.
-        if self.voice_service is not None:
-            try:
-                self.voice_service.stop_speaking()
-            except Exception as error:
-                print(
-                    "Local voice stop error: "
-                    f"{type(error).__name__}: {error}"
-                )
-
-        if service is not None:
-            # First cancel the active Realtime response so no more PCM is
-            # added while the conversation is being shut down.
-            try:
-                service.cancel_response()
-            except Exception as error:
-                print(
-                    "Realtime cancel error: "
-                    f"{type(error).__name__}: {error}"
-                )
-
-            try:
-                service.stop_conversation()
-            except Exception as error:
-                print(
-                    "Realtime stop error: "
-                    f"{type(error).__name__}: {error}"
-                )
-
-        # Do not allow queued legacy/streaming TTS chunks to restart speech.
-        if self.speech_queue is not None:
-            try:
-                while True:
-                    self.speech_queue.get_nowait()
-            except queue.Empty:
-                pass
-
-            try:
-                self.speech_queue.put_nowait(None)
-            except queue.Full:
-                pass
-
+        self.voice_is_busy = False
         self.speech_is_busy = False
         self.continuous_voice = False
+        if getattr(self, "setting_voice_text", False):
+            self.setting_voice_text = False
 
+        if speech_queue is not None:
+            try:
+                while True:
+                    speech_queue.get_nowait()
+            except queue.Empty:
+                pass
+            speech_queue.put_nowait(None)
+
+        errors = []
+        if local is not None:
+            try:
+                local.cancel_pending()
+            except Exception as error:
+                errors.append(f"Local voice stop error: {error}")
+        if service is not None:
+            try:
+                if not service.stop(permanent=True):
+                    errors.append("Realtime connection is still closing")
+            except Exception as error:
+                errors.append(f"Realtime stop error: {error}")
+
+        self._hide_music_recording_popup()
+        self._hide_web_search_popup()
         self.voice_btn.text = "Voice"
-        self.voice_status.text = "Realtime voice stopped"
+        self.voice_status.text = "; ".join(errors) if errors else "Voice stopped"
         self.set_controls_enabled(True)
 
     def _finish_realtime_error(
@@ -3340,7 +3288,15 @@ class AIScreen(Screen):
             self.set_controls_enabled(True)
             return
 
-        self.realtime_voice_active = False
+        if self.realtime_voice_active:
+            self.realtime_typed_request_active = False
+            self.ai_is_busy = False
+            self.voice_status.text = f"Realtime error: {message}"
+            self.set_controls_enabled(True)
+            self.voice_btn.text = "Stop Voice"
+            return
+        self.stop_realtime_voice()
+        self.realtime_voice_connecting = False
         self.realtime_typed_request_active = False
         self.ai_is_busy = False
         self.voice_btn.text = "Voice"
@@ -3674,6 +3630,10 @@ class AIScreen(Screen):
         if not text:
             return
 
+        if AIActions.is_stop_voice_command(text):
+            self.stop_realtime_voice()
+            return
+
         # While a local skill answer is being spoken, the always-on
         # Realtime microphone may hear M12's own speaker output. Ignore
         # those echo transcripts, but still allow a real Stop/Стоп command.
@@ -3713,10 +3673,9 @@ class AIScreen(Screen):
 
             # Continue hands-free in Control Mode.
             self.continuous_voice = True
-            Clock.schedule_once(
-                self.begin_voice_cycle,
-                0.7,
-            )
+            self.voice_btn.text = "Stop Voice"
+            self.voice_btn.disabled = False
+            self._schedule_voice_callback(self.begin_voice_cycle, 0.7)
             return
 
         self.append_message(
@@ -3803,8 +3762,12 @@ class AIScreen(Screen):
     def on_realtime_local_request(
         self,
         transcript,
+        generation=None,
     ):
         """Run local skills on Kivy's main thread and return their result."""
+        generation = self._voice_generation if generation is None else generation
+        if generation != self._voice_generation:
+            return True, ""
         text = str(transcript).strip()
 
         if not text:
@@ -3812,10 +3775,7 @@ class AIScreen(Screen):
 
         if self.realtime_local_speech_active:
             if self.is_local_speech_stop_command(text):
-                Clock.schedule_once(
-                    self.stop_realtime_local_speech,
-                    0,
-                )
+                self._schedule_voice_callback(self.stop_realtime_local_speech, generation=generation)
 
             # Swallow everything heard while local TTS is active. Most of
             # it is the device hearing its own speaker. Returning handled
@@ -3830,6 +3790,8 @@ class AIScreen(Screen):
 
         def run_local_router(dt):
             try:
+                if generation != self._voice_generation:
+                    return
                 handled, answer = (
                     self.ai_router.process_local(
                         message=text,
@@ -3861,10 +3823,14 @@ class AIScreen(Screen):
             0,
         )
 
-        if not completed.wait(timeout=5.0):
-            print(
-                "Realtime local routing timed out."
-            )
+        # Do not block socket shutdown waiting on a UI callback after Stop.
+        for _ in range(100):
+            if generation != self._voice_generation:
+                return True, ""
+            if completed.wait(timeout=0.05):
+                break
+        else:
+            print("Realtime local routing timed out.")
             return False, ""
 
         return (
@@ -3926,42 +3892,20 @@ class AIScreen(Screen):
 
         threading.Thread(
             target=self._speak_realtime_local_answer,
-            args=(text,),
+            args=(text, service, self._voice_generation),
             daemon=True,
         ).start()
 
-    def _speak_realtime_local_answer(
-        self,
-        answer,
-    ):
+    def _speak_realtime_local_answer(self, answer, service, generation):
         try:
-            service = self.realtime_voice_service
-
-            if service is None:
-                raise RuntimeError(
-                    "Realtime voice service is not available."
-                )
-
-            service.speak_local_answer(
-                answer
-            )
+            if service is not None:
+                service.speak_local_answer(answer)
             return
-
         except Exception as error:
-            error_message = (
-                f"{type(error).__name__}: {error}"
-            )
-            print(
-                "Realtime local-answer speech error: "
-                f"{error_message}"
-            )
-
-        Clock.schedule_once(
-            lambda dt: self._finish_realtime_local_answer(
-                error_message
-            ),
-            0,
-        )
+            message = f"{type(error).__name__}: {error}"
+            self._schedule_voice_callback(
+                lambda dt: self._finish_realtime_local_answer(message),
+                generation=generation)
 
     def on_realtime_local_speech_done(
         self,
@@ -4106,33 +4050,12 @@ class AIScreen(Screen):
             0,
         )
 
-    def start_control_voice_input(
-        self,
-        instance=None,
-    ):
-        # Press Stop Voice while M12 is speaking to interrupt it.
-        if self.speech_is_busy:
-            if self.voice_service is not None:
-                self.voice_service.stop_speaking()
-
-            self.speech_is_busy = False
-            self.continuous_voice = False
-            self.voice_btn.text = "Voice"
-            self.voice_status.text = "Voice answer stopped"
-            self.set_controls_enabled(True)
+    def start_control_voice_input(self, instance=None):
+        if self.continuous_voice or self.voice_is_busy or self.speech_is_busy:
+            self.stop_realtime_voice()
             return
-
-        # Press Voice once to start continuous conversation.
-        # Press Stop Voice to stop automatic listening.
-        if self.continuous_voice:
-            self.continuous_voice = False
-            self.voice_btn.text = "Voice"
-            self.voice_status.text = "Voice conversation stopped"
+        if self.ai_is_busy:
             return
-
-        if self.voice_is_busy or self.ai_is_busy:
-            return
-
         self.continuous_voice = True
         self.begin_voice_cycle()
 
@@ -4150,52 +4073,36 @@ class AIScreen(Screen):
         self.voice_is_busy = True
         self.set_controls_enabled(False)
 
-        self.voice_btn.text = "Listening..."
+        self.voice_btn.text = "Stop Voice"
         self.voice_status.text = (
             "Speak now — recording for 6 seconds"
         )
 
         self.message_input.focus = False
 
-        threading.Thread(
-            target=self.record_voice_worker,
-            daemon=True,
-        ).start()
-
-    def record_voice_worker(self):
         try:
             if self.voice_service is None:
                 self.voice_service = VoiceService()
-                self.voice_service.set_transcription_language(
-                    self.voice_language,
-                    save=False,
-                )
-
-            recognized_text = (
-                self.voice_service
-                .record_and_transcribe(
-                    duration=6
-                )
-            )
-
-            Clock.schedule_once(
-                lambda dt: self.voice_success(
-                    recognized_text
-                ),
-                0,
-            )
-
+                self.voice_service.set_transcription_language(self.voice_language, save=False)
         except Exception as error:
-            error_message = (
-                f"{type(error).__name__}: {error}"
-            )
+            self.voice_error(f"{type(error).__name__}: {error}")
+            return
 
-            Clock.schedule_once(
-                lambda dt: self.voice_error(
-                    error_message
-                ),
-                0,
-            )
+        threading.Thread(
+            target=self.record_voice_worker,
+            args=(self.voice_service, self._voice_generation),
+            daemon=True,
+        ).start()
+
+    def record_voice_worker(self, service, generation):
+        try:
+            recognized_text = service.record_and_transcribe(duration=6)
+            self._schedule_voice_callback(
+                lambda dt: self.voice_success(recognized_text), generation=generation)
+        except Exception as error:
+            error_message = f"{type(error).__name__}: {error}"
+            self._schedule_voice_callback(
+                lambda dt: self.voice_error(error_message), generation=generation)
 
     def voice_success(
         self,
@@ -4206,7 +4113,7 @@ class AIScreen(Screen):
         ).strip()
 
         self.voice_is_busy = False
-        self.voice_btn.text = "Voice"
+        self.voice_btn.text = "Stop Voice" if self.continuous_voice else "Voice"
 
         if not recognized_text:
             self.voice_status.text = (
@@ -4226,7 +4133,7 @@ class AIScreen(Screen):
         self.setting_voice_text = False
 
         # Automatically submit the voice command.
-        Clock.schedule_once(
+        self._schedule_voice_callback(
             lambda dt: self.send_voice_message(
                 recognized_text
             ),
@@ -4269,14 +4176,11 @@ class AIScreen(Screen):
 
             if source == "voice":
                 self.continuous_voice = True
-                Clock.schedule_once(
-                    self.begin_voice_cycle,
-                    0.7,
-                )
+                self.voice_btn.text = "Stop Voice"
+                self.voice_btn.disabled = False
+                self._schedule_voice_callback(self.begin_voice_cycle, 0.7)
 
         else:
-            self.continuous_voice = False
-
             answer = self.set_mode(
                 control_mode=False,
                 announce=True,
@@ -4288,10 +4192,7 @@ class AIScreen(Screen):
             )
 
             if source == "voice":
-                Clock.schedule_once(
-                    lambda dt: self.start_realtime_voice(),
-                    0.7,
-                )
+                self.start_realtime_voice()
 
         self.voice_status.text = answer
         return True
@@ -4300,6 +4201,11 @@ class AIScreen(Screen):
         self,
         recognized_text,
     ):
+        if not self.continuous_voice:
+            return
+        if AIActions.is_stop_voice_command(recognized_text):
+            AIActions.stop_listening_and_go_back(self)
+            return
         # Global mode commands must work even while AI is busy.
         if self.handle_global_mode_command(
             recognized_text,
@@ -4345,7 +4251,7 @@ class AIScreen(Screen):
             # Do not add silence notices to the chat history.
             # This lets the user keep reading a scrolled-up answer
             # without the conversation jumping back to the bottom.
-            Clock.schedule_once(
+            self._schedule_voice_callback(
                 self.begin_voice_cycle,
                 1.2,
             )
@@ -4428,6 +4334,11 @@ class AIScreen(Screen):
         )
 
         if not user_message:
+            return
+
+        if AIActions.is_stop_voice_command(user_message):
+            self.message_input.text = ""
+            self.stop_realtime_voice()
             return
 
         # Global mode commands must bypass all busy checks.
@@ -4584,7 +4495,7 @@ class AIScreen(Screen):
 
                 self.ai_is_busy = False
                 self.set_controls_enabled(True)
-                self.voice_btn.text = "Voice"
+                self.voice_btn.text = "Stop Voice" if self.realtime_voice_active else "Voice"
                 self.voice_status.text = "AI Mode"
                 return
 
@@ -4599,9 +4510,17 @@ class AIScreen(Screen):
             self.realtime_typed_request_active = True
             self.voice_status.text = "Realtime answering..."
 
+            self.voice_btn.text = "Stop Voice"
+            self.set_controls_enabled(False)
+            try:
+                service = self._get_realtime_service()
+                service.language = self.voice_language
+            except Exception as error:
+                self._finish_typed_realtime_send_error(f"{type(error).__name__}: {error}")
+                return
             threading.Thread(
                 target=self._send_typed_realtime_request_worker,
-                args=(user_message,),
+                args=(user_message, service, self._voice_generation),
                 daemon=True,
             ).start()
             return
@@ -4629,82 +4548,26 @@ class AIScreen(Screen):
 
         threading.Thread(
             target=self.request_ai_response,
-            args=(user_message,),
+            args=(user_message, self._voice_generation),
             daemon=True,
         ).start()
 
 
-    def _send_typed_realtime_request_worker(
-        self,
-        user_message,
-    ):
-        """Send typed AI text through the active Realtime session."""
+    def _send_typed_realtime_request_worker(self, user_message, service, generation):
         try:
-            service = self.realtime_voice_service
-
-            if service is None:
-                service = RealtimeVoiceService(
-                    on_status=(
-                        self.on_realtime_status
-                    ),
-                    on_user_transcript=(
-                        self.on_realtime_user_transcript
-                    ),
-                    on_text_delta=(
-                        self.on_realtime_text_delta
-                    ),
-                    on_text_done=(
-                        self.on_realtime_text_done
-                    ),
-                    on_speech_started=(
-                        self.on_realtime_speech_started
-                    ),
-                    on_speech_stopped=(
-                        self.on_realtime_speech_stopped
-                    ),
-                    on_local_request=(
-                        self.on_realtime_local_request
-                    ),
-                    on_local_answer=(
-                        self.on_realtime_local_answer
-                    ),
-                    on_local_speech_done=(
-                        self.on_realtime_local_speech_done
-                    ),
-                    on_error=(
-                        self.on_realtime_error
-                    ),
-                )
-                self.realtime_voice_service = service
-
-            service.language = self.voice_language
-            service.send_text(
-                user_message
-            )
-
+            service.send_text(user_message)
         except Exception as error:
-            error_message = (
-                f"{type(error).__name__}: {error}"
-            )
-
-            print(
-                "Typed Realtime send error: "
-                + error_message
-            )
-
-            Clock.schedule_once(
-                lambda dt, message=error_message: (
-                    self._finish_typed_realtime_send_error(
-                        message
-                    )
-                ),
-                0,
-            )
+            message = f"{type(error).__name__}: {error}"
+            self._schedule_voice_callback(
+                lambda dt: self._finish_typed_realtime_send_error(message),
+                generation=generation)
 
     def _finish_typed_realtime_send_error(
         self,
         error_message,
     ):
+        if not self.realtime_voice_active and not self.realtime_voice_connecting:
+            self.stop_realtime_voice()
         self.realtime_typed_request_active = False
         self.ai_is_busy = False
         self.set_controls_enabled(True)
@@ -4827,7 +4690,7 @@ class AIScreen(Screen):
         if self.continuous_voice:
             self.voice_btn.text = "Stop Voice"
             self.voice_status.text = "Listening again..."
-            Clock.schedule_once(
+            self._schedule_voice_callback(
                 self.begin_voice_cycle,
                 1.4,
             )
@@ -4854,7 +4717,7 @@ class AIScreen(Screen):
         if self.continuous_voice:
             self.voice_btn.text = "Stop Voice"
             self.voice_status.text = "Listening again..."
-            Clock.schedule_once(self.begin_voice_cycle, 1.8)
+            self._schedule_voice_callback(self.begin_voice_cycle, 1.8)
         else:
             self.voice_btn.text = "Voice"
             self.voice_status.text = "Voice ready"
@@ -4886,7 +4749,7 @@ class AIScreen(Screen):
             self.voice_btn.text = "Stop Voice"
             self.voice_status.text = "Listening again..."
 
-            Clock.schedule_once(
+            self._schedule_voice_callback(
                 self.begin_voice_cycle,
                 1.8,
             )
@@ -4894,28 +4757,17 @@ class AIScreen(Screen):
             self.voice_btn.text = "Voice"
             self.voice_status.text = "Voice ready"
 
-    def request_ai_response(
-        self,
-        user_message,
-    ):
+    def request_ai_response(self, user_message, generation):
         try:
             answer = self.ai_router.process_ai_stream(
                 message=user_message,
-                on_delta=self.receive_ai_delta,
+                on_delta=lambda delta: self._schedule_voice_callback(
+                    lambda dt: self.apply_ai_delta(delta), generation=generation),
             )
-
         except Exception as error:
-            answer = (
-                "AI router error: "
-                f"{type(error).__name__}: {error}"
-            )
-
-        Clock.schedule_once(
-            lambda dt: self.finish_streaming_response(
-                answer
-            ),
-            0,
-        )
+            answer = f"AI router error: {type(error).__name__}: {error}"
+        self._schedule_voice_callback(
+            lambda dt: self.finish_streaming_response(answer), generation=generation)
 
     def receive_ai_delta(
         self,
@@ -5076,18 +4928,18 @@ class AIScreen(Screen):
                 "Empty AI response"
             )
 
-    def start_streaming_speech_queue(
-        self,
-    ):
+    def start_streaming_speech_queue(self):
         self.speech_queue = queue.Queue()
         self.speech_is_busy = True
         self.voice_status.text = "Answering..."
         self.voice_btn.text = "Stop Voice"
-
-        threading.Thread(
-            target=self.streaming_speech_worker,
-            daemon=True,
-        ).start()
+        self.voice_btn.disabled = False
+        if self.voice_service is None:
+            self.voice_service = VoiceService()
+            self.voice_service.set_transcription_language(self.voice_language, save=False)
+        threading.Thread(target=self.streaming_speech_worker,
+                         args=(self.speech_queue, self.voice_service, self._voice_generation),
+                         daemon=True).start()
 
     def enqueue_completed_sentences(
         self,
@@ -5124,44 +4976,18 @@ class AIScreen(Screen):
                 chunk
             )
 
-    def streaming_speech_worker(
-        self,
-    ):
+    def streaming_speech_worker(self, speech_queue, service, generation):
         error_message = ""
-
         try:
-            if self.voice_service is None:
-                self.voice_service = VoiceService()
-                self.voice_service.set_transcription_language(
-                    self.voice_language,
-                    save=False,
-                )
-
-            while True:
-                item = self.speech_queue.get()
-
-                if item is None:
+            while generation == self._voice_generation:
+                item = speech_queue.get()
+                if item is None or generation != self._voice_generation:
                     break
-
-                self.voice_service.speak_text(
-                    item
-                )
-
+                service.speak_text(item)
         except Exception as error:
-            error_message = (
-                f"{type(error).__name__}: {error}"
-            )
-            print(
-                "Voice answer error: "
-                f"{error_message}"
-            )
-
-        Clock.schedule_once(
-            lambda dt: self.finish_speaking_answer(
-                error_message
-            ),
-            0,
-        )
+            error_message = f"{type(error).__name__}: {error}"
+        self._schedule_voice_callback(
+            lambda dt: self.finish_speaking_answer(error_message), generation=generation)
 
     def finish_speaking_answer(
         self,
@@ -5185,7 +5011,7 @@ class AIScreen(Screen):
                 "Listening again..."
             )
 
-            Clock.schedule_once(
+            self._schedule_voice_callback(
                 self.begin_voice_cycle,
                 0.55,
             )
@@ -5207,7 +5033,11 @@ class AIScreen(Screen):
     ):
         disabled = not enabled
 
-        self.voice_btn.disabled = disabled
+        self.voice_btn.disabled = disabled and not (
+            self.realtime_voice_active or self.realtime_voice_connecting
+            or self.realtime_typed_request_active or self.continuous_voice
+            or self.voice_is_busy or self.speech_is_busy
+        )
         self.send_btn.disabled = disabled
         self.clear_btn.disabled = disabled
         self.copy_btn.disabled = disabled

@@ -47,3 +47,16 @@ utils/.m12_mac_aec_bridge
 
 # Runtime alarm data
 data/alarms/alarms.json
+
+# M12 OS private runtime data
+/backups/
+/updates/
+/logs/
+/.idea/
+/data/*
+!/data/sounds/
+/data/sounds/*
+!/data/sounds/reminder.wav
+!/data/sounds/reminder2.wav
+/config/*
+!/config/version.py

@@ -17,6 +17,7 @@ from pathlib import Path
 from kivy.utils import platform as kivy_platform
 from openai import AsyncOpenAI
 
+from services.ai_actions import AIActions
 from services.memory_manager import get_memory_manager
 from services.api_key_manager import APIKeyManager
 from services.music_recognition_service import MusicRecognitionService
@@ -226,6 +227,10 @@ class RealtimeVoiceService:
         self._connection = None
 
         self._stop_event = threading.Event()
+        # A disposed instance must never be restarted by a delayed worker.
+        self._retired = threading.Event()
+        self._lifecycle_lock = threading.RLock()
+        self._run_task = None
         self._connected_event = (
             threading.Event()
         )
@@ -552,44 +557,45 @@ class RealtimeVoiceService:
         No other code path should independently decide whether normal
         Realtime microphone capture is enabled.
         """
-        should_enable = self._should_microphone_be_enabled()
-        currently_enabled = self._microphone_enabled.is_set()
+        with self._lifecycle_lock:
+            should_enable = self._should_microphone_be_enabled()
+            currently_enabled = self._microphone_enabled.is_set()
 
-        if should_enable:
-            self._echo_paused_microphone = False
+            if should_enable:
+                self._echo_paused_microphone = False
 
-            try:
-                self._start_microphone()
-            except Exception as error:
-                self._report_error(
-                    "Realtime microphone start failed",
-                    error,
+                try:
+                    self._start_microphone()
+                except Exception as error:
+                    self._report_error(
+                        "Realtime microphone start failed",
+                        error,
+                    )
+                    return False
+
+                if emit_status and not currently_enabled:
+                    self._emit_status(
+                        "Realtime voice is listening."
+                    )
+
+                return True
+
+            self._echo_paused_microphone = True
+
+            if currently_enabled:
+                # Android AudioRecord remains alive; captured samples are gated
+                # by _microphone_enabled. Desktop capture is closed while muted.
+                if IS_ANDROID:
+                    self._microphone_enabled.clear()
+                else:
+                    self._stop_microphone()
+
+                self._drain_queue(
+                    self._microphone_queue
                 )
-                return False
+                self._user_transcript = ""
 
-            if emit_status and not currently_enabled:
-                self._emit_status(
-                    "Realtime voice is listening."
-                )
-
-            return True
-
-        self._echo_paused_microphone = True
-
-        if currently_enabled:
-            # Android AudioRecord remains alive; captured samples are gated
-            # by _microphone_enabled. Desktop capture is closed while muted.
-            if IS_ANDROID:
-                self._microphone_enabled.clear()
-            else:
-                self._stop_microphone()
-
-            self._drain_queue(
-                self._microphone_queue
-            )
-            self._user_transcript = ""
-
-        return False
+            return False
 
     def _pause_microphone_for_assistant(self):
         """
@@ -698,6 +704,9 @@ class RealtimeVoiceService:
         with self._echo_resume_lock:
             if generation != self._echo_resume_generation:
                 return
+
+        if self._stop_event.is_set():
+            return
 
         was_local = self._local_speech_response
 
@@ -857,44 +866,43 @@ class RealtimeVoiceService:
         """
         Start the background Realtime connection.
         """
-        if (
-            self._thread is not None
-            and self._thread.is_alive()
-        ):
-            if wait_until_ready:
-                return self.wait_until_ready(
-                    timeout=timeout
+        with self._lifecycle_lock:
+            if self._retired.is_set():
+                return False
+            if self._thread is not None and self._thread.is_alive():
+                if self._stop_event.is_set():
+                    return False
+            else:
+                self._stop_event.clear()
+                if self._retired.is_set():
+                    self._stop_event.set()
+                    return False
+                self._connected_event.clear()
+                self._ready_event.clear()
+                self._last_error = ""
+
+                # A new Realtime session must never inherit a completed/pending
+                # local answer or transcript from the previous voice session.
+                self._response_transcript = ""
+                self._user_transcript = ""
+                self._response_in_progress = False
+                self._pending_tool_followup = False
+                self._local_speech_response = False
+                self._assistant_speaking.clear()
+                self._echo_paused_microphone = False
+                self._local_echo_suppress_until = 0.0
+                self._processed_transcript_ids.clear()
+                self._last_transcript_text = ""
+                self._last_transcript_time = 0.0
+                self._clear_audio_queues()
+
+                self._thread = threading.Thread(
+                    target=self._thread_main,
+                    name="M12RealtimeVoice",
+                    daemon=True,
                 )
 
-            return True
-
-        self._stop_event.clear()
-        self._connected_event.clear()
-        self._ready_event.clear()
-        self._last_error = ""
-
-        # A new Realtime session must never inherit a completed/pending
-        # local answer or transcript from the previous voice session.
-        self._response_transcript = ""
-        self._user_transcript = ""
-        self._response_in_progress = False
-        self._pending_tool_followup = False
-        self._local_speech_response = False
-        self._assistant_speaking.clear()
-        self._echo_paused_microphone = False
-        self._local_echo_suppress_until = 0.0
-        self._processed_transcript_ids.clear()
-        self._last_transcript_text = ""
-        self._last_transcript_time = 0.0
-        self._clear_audio_queues()
-
-        self._thread = threading.Thread(
-            target=self._thread_main,
-            name="M12RealtimeVoice",
-            daemon=True,
-        )
-
-        self._thread.start()
+                self._thread.start()
 
         if wait_until_ready:
             return self.wait_until_ready(
@@ -903,21 +911,15 @@ class RealtimeVoiceService:
 
         return True
 
-    def wait_until_ready(
-        self,
-        timeout=20.0,
-    ):
-        ready = self._ready_event.wait(
-            timeout=max(
-                0.1,
-                float(timeout),
-            )
-        )
-
-        return bool(
-            ready
-            and self.is_connected
-        )
+    def wait_until_ready(self, timeout=20.0):
+        deadline = time.monotonic() + max(0.1, float(timeout))
+        while not self._stop_event.is_set() and not self._retired.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            if self._ready_event.wait(min(0.1, remaining)):
+                return self.is_connected and not self._stop_event.is_set()
+        return False
 
     @staticmethod
     def _run_pactl(*args, timeout=3.0):
@@ -1361,48 +1363,49 @@ class RealtimeVoiceService:
 
         Server VAD detects when the user starts and stops speaking.
         """
-        self._start_android_voice_foreground_service()
-
         if not self.start(
             wait_until_ready=True,
             timeout=timeout,
         ):
-            self._stop_android_voice_foreground_service()
             raise RuntimeError(
                 "Realtime connection is not ready. "
                 f"{self._last_error}"
             )
 
-        self._clear_audio_queues()
-        self._text_input_mode = False
+        with self._lifecycle_lock:
+            if self._stop_event.is_set() or self._retired.is_set():
+                return False
+            self._start_android_voice_foreground_service()
+            self._clear_audio_queues()
+            self._text_input_mode = False
 
-        self._acquire_android_wake_lock()
-        self._setup_android_communication_mode()
+            self._acquire_android_wake_lock()
+            self._setup_android_communication_mode()
 
-        # Mark the conversation active before starting audio threads.
-        # The speaker worker checks this flag immediately; starting it
-        # first caused the thread to exit before any audio arrived.
-        self._conversation_active.set()
+            # Mark the conversation active before starting audio threads.
+            # The speaker worker checks this flag immediately; starting it
+            # first caused the thread to exit before any audio arrived.
+            self._conversation_active.set()
 
-        try:
-            self._setup_linux_aec()
-            self._start_speaker()
-            self._apply_microphone_policy()
+            try:
+                self._setup_linux_aec()
+                self._start_speaker()
+                self._apply_microphone_policy()
 
-        except Exception:
-            self._conversation_active.clear()
-            self._stop_microphone()
-            self._stop_speaker()
-            self._teardown_linux_aec()
-            self._restore_android_audio_mode()
-            self._release_android_wake_lock()
-            raise
+            except Exception:
+                self._conversation_active.clear()
+                self._stop_microphone()
+                self._stop_speaker()
+                self._teardown_linux_aec()
+                self._restore_android_audio_mode()
+                self._release_android_wake_lock()
+                raise
 
-        self._emit_status(
-            "Realtime voice is listening."
-        )
+            self._emit_status(
+                "Realtime voice is listening."
+            )
 
-        return True
+            return True
 
     def start_text_session(
         self,
@@ -1425,26 +1428,29 @@ class RealtimeVoiceService:
                 f"{self._last_error}"
             )
 
-        self._clear_audio_queues()
-        self._text_input_mode = True
-        self._conversation_active.set()
+        with self._lifecycle_lock:
+            if self._stop_event.is_set() or self._retired.is_set():
+                return False
+            self._clear_audio_queues()
+            self._text_input_mode = True
+            self._conversation_active.set()
 
-        try:
-            self._start_speaker()
-            self._apply_microphone_policy()
+            try:
+                self._start_speaker()
+                self._apply_microphone_policy()
 
-        except Exception:
-            self._conversation_active.clear()
-            self._text_input_mode = False
-            self._stop_microphone()
-            self._stop_speaker()
-            raise
+            except Exception:
+                self._conversation_active.clear()
+                self._text_input_mode = False
+                self._stop_microphone()
+                self._stop_speaker()
+                raise
 
-        self._emit_status(
-            "Realtime text is ready."
-        )
+            self._emit_status(
+                "Realtime text is ready."
+            )
 
-        return True
+            return True
 
     def pause_listening(
         self,
@@ -1464,52 +1470,9 @@ class RealtimeVoiceService:
             "Realtime paused."
         )
 
-    def resume_listening(
-        self,
-    ):
-        """
-        Resume the original continuous speech-to-speech conversation.
-        """
-        self._start_android_voice_foreground_service()
-
-        if not self.is_connected:
-            if not self.start(
-                wait_until_ready=True,
-                timeout=20.0,
-            ):
-                raise RuntimeError(
-                    "Realtime connection is not ready. "
-                    f"{self._last_error}"
-                )
-
-        self._drain_queue(
-            self._microphone_queue
-        )
-        self._user_transcript = ""
-
-        self._acquire_android_wake_lock()
-        self._setup_android_communication_mode()
-        self._text_input_mode = False
-
-        self._conversation_active.set()
-
-        try:
-            self._setup_linux_aec()
-            self._start_speaker()
-            self._apply_microphone_policy()
-
-        except Exception:
-            self._conversation_active.clear()
-            self._stop_microphone()
-            self._stop_speaker()
-            self._teardown_linux_aec()
-            self._restore_android_audio_mode()
-            self._release_android_wake_lock()
-            raise
-
-        self._emit_status(
-            "Realtime voice is listening."
-        )
+    def resume_listening(self):
+        """Resume the continuous speech-to-speech conversation."""
+        return self.start_conversation()
 
     def stop_conversation(
         self,
@@ -1517,84 +1480,78 @@ class RealtimeVoiceService:
         """
         Stop microphone and speaker but keep WebSocket connected.
         """
-        self._conversation_active.clear()
-        self._text_input_mode = False
-        self._assistant_speaking.clear()
-        self._local_speech_response = False
-        self._echo_paused_microphone = False
+        with self._lifecycle_lock:
+            self._conversation_active.clear()
+            self._text_input_mode = False
+            self._assistant_speaking.clear()
+            self._local_speech_response = False
+            self._echo_paused_microphone = False
 
-        with self._echo_resume_lock:
-            self._echo_resume_generation += 1
+            with self._echo_resume_lock:
+                self._echo_resume_generation += 1
 
-        self._microphone_enabled.clear()
+            self._microphone_enabled.clear()
 
-        self._stop_microphone()
-        self._stop_speaker()
-        self._clear_audio_queues()
-        self._teardown_linux_aec()
-        self._restore_android_audio_mode()
+            self._stop_microphone()
+            self._stop_speaker()
+            self._clear_audio_queues()
+            self._teardown_linux_aec()
+            self._restore_android_audio_mode()
 
-        self._release_android_wake_lock()
-        self._stop_android_voice_foreground_service()
+            self._release_android_wake_lock()
+            self._stop_android_voice_foreground_service()
 
-        # Drop all transient turn state when Voice is stopped. Conversation
-        # memory remains intact, but the last local answer (for example a
-        # Contacts result) must not be replayed when Voice starts again.
-        self._response_transcript = ""
-        self._user_transcript = ""
-        self._response_in_progress = False
-        self._pending_tool_followup = False
-        self._local_speech_response = False
-        self._local_echo_suppress_until = 0.0
-        self._processed_transcript_ids.clear()
-        self._last_transcript_text = ""
-        self._last_transcript_time = 0.0
+            # Drop all transient turn state when Voice is stopped. Conversation
+            # memory remains intact, but the last local answer (for example a
+            # Contacts result) must not be replayed when Voice starts again.
+            self._response_transcript = ""
+            self._user_transcript = ""
+            self._response_in_progress = False
+            self._pending_tool_followup = False
+            self._local_speech_response = False
+            self._local_echo_suppress_until = 0.0
+            self._processed_transcript_ids.clear()
+            self._last_transcript_text = ""
+            self._last_transcript_time = 0.0
 
-        self._emit_status(
-            "Realtime voice stopped."
-        )
-
-    def stop(
-        self,
-        timeout=6.0,
-    ):
-        """
-        Stop microphone, speaker, connection, and event loop.
-        """
-        self.stop_conversation()
-        self._stop_event.set()
-
-        loop = self._loop
-
-        if (
-            loop is not None
-            and loop.is_running()
-        ):
-            try:
-                asyncio.run_coroutine_threadsafe(
-                    self._request_shutdown(),
-                    loop,
-                )
-            except Exception:
-                pass
-
-        thread = self._thread
-
-        if (
-            thread is not None
-            and thread.is_alive()
-            and thread is not threading.current_thread()
-        ):
-            thread.join(
-                timeout=max(
-                    0.1,
-                    float(timeout),
-                )
+            self._emit_status(
+                "Realtime voice stopped."
             )
 
-        self._running = False
+    def stop(self, timeout=6.0, *, permanent=False):
+        """Close capture, playback and the socket; optionally retire this instance."""
+        if permanent:
+            self._retired.set()
+        # Gate capture and responses before waiting on any audio or network I/O.
+        self._stop_event.set()
+        self._conversation_active.clear()
+        self._microphone_enabled.clear()
+        with self._music_recognition_lock:
+            self._music_recognition_capture_active = False
+            self._music_recognition_waiting_for_ack = False
+            self._music_recognition_audio.clear()
+        self._music_recognition_response_done.set()
+        self._music_recognition_capture_started.set()
+        self._music_recognition_capture_done.set()
+
+        loop = self._loop
+        task = self._run_task
+        if loop is not None and task is not None:
+            try:
+                loop.call_soon_threadsafe(task.cancel)
+            except RuntimeError:
+                pass
+
+        self.stop_conversation()
+
+        thread = self._thread
+        if (thread is not None and thread.is_alive()
+                and thread is not threading.current_thread()):
+            thread.join(timeout=max(0.1, float(timeout)))
+
         self._connected_event.clear()
         self._ready_event.clear()
+        return thread is None or not thread.is_alive()
 
     def restart(
         self,
@@ -1622,6 +1579,9 @@ class RealtimeVoiceService:
         """
         Send a text message through the same Realtime session.
         """
+        if self._stop_event.is_set() or self._retired.is_set():
+            return False
+
         message = str(text).strip()
 
         if not message:
@@ -1645,6 +1605,8 @@ class RealtimeVoiceService:
                 f"{self._last_error}"
             )
 
+        if self._stop_event.is_set() or self._retired.is_set():
+            return False
         loop = self._loop
 
         if (
@@ -1687,6 +1649,9 @@ class RealtimeVoiceService:
         the normal AI conversation so local text does not become a new user
         prompt or alter conversational reasoning context.
         """
+        if self._stop_event.is_set() or self._retired.is_set():
+            return False
+
         message = str(text or "").strip()
 
         if not message:
@@ -1706,6 +1671,8 @@ class RealtimeVoiceService:
                 f"{self._last_error}"
             )
 
+        if self._stop_event.is_set() or self._retired.is_set():
+            return False
         loop = self._loop
 
         if (
@@ -1838,6 +1805,8 @@ class RealtimeVoiceService:
                 self._run()
             )
 
+        except asyncio.CancelledError:
+            pass
         except Exception as error:
             self._report_error(
                 "Realtime thread failed",
@@ -1850,11 +1819,13 @@ class RealtimeVoiceService:
             self._ready_event.clear()
             self._connection = None
             self._loop = None
+            self._run_task = None
 
     async def _run(
         self,
     ):
         self._loop = asyncio.get_running_loop()
+        self._run_task = asyncio.current_task()
         self._send_queue = asyncio.Queue()
 
         delay = self.reconnect_delay
@@ -2034,6 +2005,8 @@ class RealtimeVoiceService:
                 "ssl": ssl_context,
             },
         ) as connection:
+            if self._stop_event.is_set():
+                return
             self._connection = connection
 
             await connection.session.update(
@@ -2047,6 +2020,8 @@ class RealtimeVoiceService:
                 connection
             )
 
+            if self._stop_event.is_set():
+                return
             self._connected_event.set()
             self._ready_event.set()
             self._last_error = ""
@@ -2406,7 +2381,7 @@ class RealtimeVoiceService:
         while not self._stop_event.is_set():
             request = await self._send_queue.get()
 
-            if request is None:
+            if request is None or self._stop_event.is_set():
                 break
 
             if request.get("type") == "text":
@@ -2530,6 +2505,9 @@ class RealtimeVoiceService:
         connection,
     ):
         """Start at most one assistant response for the current turn."""
+        if self._stop_event.is_set() or self._retired.is_set():
+            return False
+
         if self._response_in_progress:
             print(
                 "[Realtime] Response already in progress; "
@@ -2740,6 +2718,16 @@ class RealtimeVoiceService:
                         self._emit_status(
                             "Realtime voice is listening."
                         )
+                    continue
+
+                if AIActions.is_stop_voice_command(transcript):
+                    # Ignore a possible assistant echo unless room capture is active.
+                    if self._microphone_enabled.is_set():
+                        self._stop_event.set()
+                        self._conversation_active.clear()
+                        self._microphone_enabled.clear()
+                        self._emit_user_transcript(transcript)
+                        break
                     continue
 
                 echo_protection_on = (
@@ -3485,6 +3473,8 @@ class RealtimeVoiceService:
                     "Timed out while recording the 7-second music sample."
                 )
 
+            if self._stop_event.is_set():
+                raise RuntimeError("Voice stopped.")
             with self._music_recognition_lock:
                 audio_bytes = bytes(
                     self._music_recognition_audio[
@@ -3915,6 +3905,9 @@ class RealtimeVoiceService:
             playback uses AudioTrack. Keeping both paths on Android native
             audio avoids tying continuous Voice to the paused SDL activity.
         """
+        if self._stop_event.is_set() or self._retired.is_set():
+            return
+
         recorder = None
         recording_started = False
         acoustic_echo_canceler = None
@@ -4287,6 +4280,9 @@ class RealtimeVoiceService:
         audio object and remains usable while M12's microphone foreground
         service keeps the application active.
         """
+        if self._stop_event.is_set() or self._retired.is_set():
+            return
+
         track = None
 
         try:
@@ -4696,6 +4692,9 @@ class RealtimeVoiceService:
     def _macos_aec_speaker_worker(
         self,
     ):
+        if self._stop_event.is_set() or self._retired.is_set():
+            return
+
         try:
             if not self._ensure_macos_aec():
                 return
@@ -4739,6 +4738,8 @@ class RealtimeVoiceService:
     def _start_microphone(
         self,
     ):
+        if self._stop_event.is_set() or self._retired.is_set():
+            return
         self._microphone_enabled.set()
 
         if self._should_use_macos_aec():
@@ -4789,6 +4790,9 @@ class RealtimeVoiceService:
                 )
             )
 
+            if self._stop_event.is_set():
+                self._stop_microphone()
+                return
             self._input_stream.start()
             self._route_linux_input_stream(
                 linux_input_ids
@@ -4846,6 +4850,9 @@ class RealtimeVoiceService:
         self,
         audio_bytes,
     ):
+        if self._stop_event.is_set() or self._retired.is_set():
+            return
+
         audio_bytes = bytes(audio_bytes)
 
         with self._music_recognition_lock:
@@ -4915,6 +4922,8 @@ class RealtimeVoiceService:
     def _start_speaker(
         self,
     ):
+        if self._stop_event.is_set() or self._retired.is_set():
+            return
         if (
             self._speaker_thread is not None
             and self._speaker_thread.is_alive()
@@ -4932,6 +4941,16 @@ class RealtimeVoiceService:
     def _stop_speaker(
         self,
     ):
+        self._drain_queue(self._speaker_queue)
+        if self._stop_event.is_set():
+            stream = self._output_stream
+            if stream is not None:
+                try:
+                    stream.abort()
+                except Exception:
+                    pass
+            if IS_ANDROID:
+                self._flush_android_speaker_audio()
         try:
             self._speaker_queue.put_nowait(
                 None
@@ -4962,6 +4981,9 @@ class RealtimeVoiceService:
     def _speaker_worker(
         self,
     ):
+        if self._stop_event.is_set() or self._retired.is_set():
+            return
+
         if IS_ANDROID:
             self._android_speaker_worker()
             return
@@ -4994,6 +5016,8 @@ class RealtimeVoiceService:
                 )
             )
 
+            if self._stop_event.is_set():
+                return
             self._output_stream.start()
             self._route_linux_output_stream(
                 linux_output_ids
@@ -5012,7 +5036,7 @@ class RealtimeVoiceService:
                 except queue.Empty:
                     continue
 
-                if audio_bytes is None:
+                if audio_bytes is None or self._stop_event.is_set():
                     break
 
                 self._output_stream.write(
@@ -5031,7 +5055,10 @@ class RealtimeVoiceService:
 
             if stream is not None:
                 try:
-                    stream.stop()
+                    if self._stop_event.is_set():
+                        stream.abort()
+                    else:
+                        stream.stop()
                 except Exception:
                     pass
 
@@ -5044,6 +5071,9 @@ class RealtimeVoiceService:
         self,
         audio_bytes,
     ):
+        if self._stop_event.is_set() or self._retired.is_set():
+            return
+
         try:
             byte_count = len(
                 audio_bytes or b""

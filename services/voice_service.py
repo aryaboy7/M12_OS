@@ -88,6 +88,9 @@ class VoiceService:
         self.playback_process = None
         self.playback_file = None
         self.playback_lock = threading.Lock()
+        # A stopped screen session discards this service instance. A worker
+        # already recording, transcribing or generating TTS may not play again.
+        self._cancelled = threading.Event()
 
         # Android uses the native MediaPlayer instead of a desktop
         # subprocess such as afplay/ffplay/mpg123.
@@ -269,7 +272,17 @@ class VoiceService:
                 f"{type(error).__name__}: {error}"
             )
 
+    def cancel_pending(self):
+        """Cancel active microphone capture and speech for this instance."""
+        self._cancelled.set()
+        self.stop_speaking()
+
+    def _check_cancelled(self):
+        if self._cancelled.is_set():
+            raise RuntimeError("Voice stopped.")
+
     def record_and_transcribe(self, duration=None):
+        self._check_cancelled()
         record_duration = (
             duration
             if duration is not None
@@ -286,6 +299,7 @@ class VoiceService:
             )
 
             try:
+                self._check_cancelled()
                 return self.transcribe_file(
                     temporary_path
                 )
@@ -305,6 +319,7 @@ class VoiceService:
         )
 
         try:
+            self._check_cancelled()
             return self.transcribe_file(
                 temporary_path
             )
@@ -411,15 +426,16 @@ class VoiceService:
             )
 
             recorder.prepare()
+            self._check_cancelled()
             recorder.start()
             started = True
 
-            time.sleep(
-                float(duration)
-            )
+            # Wake immediately when Stop Voice cancels the recording.
+            self._cancelled.wait(float(duration))
 
             recorder.stop()
             started = False
+            self._check_cancelled()
 
         except Exception as error:
             if started:
@@ -487,19 +503,42 @@ class VoiceService:
             duration * self.sample_rate
         )
 
+        recording = np.zeros((frame_count, self.channels), dtype="int16")
+        position = 0
+        finished = threading.Event()
+
+        def capture(indata, frames, time_info, status):
+            nonlocal position
+            if self._cancelled.is_set():
+                finished.set()
+                raise sd.CallbackAbort
+            count = min(frames, frame_count - position)
+            if count:
+                recording[position:position + count] = indata[:count]
+                position += count
+            if position >= frame_count:
+                finished.set()
+                raise sd.CallbackStop
+
+        # Wait in short intervals to make cancellation independent of audio
+        # device callbacks; the worker aborts and closes its own stream.
         try:
-            recording = sd.rec(
-                frame_count,
-                samplerate=self.sample_rate,
-                channels=self.channels,
-                dtype="int16",
-            )
-            sd.wait()
+            self._check_cancelled()
+            with sd.InputStream(samplerate=self.sample_rate, channels=self.channels,
+                                dtype="int16", callback=capture) as stream:
+                deadline = time.monotonic() + float(duration) + 2.0
+                while not finished.wait(0.025):
+                    if self._cancelled.is_set():
+                        stream.abort()
+                        break
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("Microphone recording timed out.")
+                if self._cancelled.is_set():
+                    stream.abort()
+                self._check_cancelled()
         except Exception as error:
             raise RuntimeError(
-                "Unable to record from the microphone. "
-                "Check microphone permission and the selected input device. "
-                f"Details: {error}"
+                "Unable to record from the microphone: " + str(error)
             ) from error
 
         if recording is None or recording.size == 0:
@@ -581,7 +620,7 @@ class VoiceService:
         """
         Generate and play speech. Call this from a worker thread.
         """
-        if not self.voice_answers_enabled:
+        if self._cancelled.is_set() or not self.voice_answers_enabled:
             return False
 
         speech_text = self.prepare_speech_text(text)
@@ -602,6 +641,8 @@ class VoiceService:
             self.create_speech_file(speech_text, speech_path)
 
             with self.playback_lock:
+                if self._cancelled.is_set():
+                    return False
                 self.playback_file = speech_path
 
             self.play_audio_file(speech_path)
@@ -688,13 +729,14 @@ class VoiceService:
             )
 
         try:
-            process = subprocess.Popen(
-                command,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-
             with self.playback_lock:
+                if self._cancelled.is_set():
+                    return False
+                process = subprocess.Popen(
+                    command,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
                 self.playback_process = process
 
             process.wait()
@@ -715,6 +757,7 @@ class VoiceService:
         This function blocks until playback finishes so the existing
         VoiceService speech lifecycle continues to work unchanged.
         """
+        player = None
         try:
             from jnius import autoclass
 
@@ -729,9 +772,10 @@ class VoiceService:
             player.prepare()
 
             with self.playback_lock:
+                if self._cancelled.is_set():
+                    return False
                 self.android_player = player
-
-            player.start()
+                player.start()
 
             while True:
                 with self.playback_lock:
