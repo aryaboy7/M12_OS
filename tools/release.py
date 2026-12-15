@@ -412,7 +412,47 @@ def verify_apk(apk, ver, tools, files, env, minapi=24, generated=None):
     print(f"APK verified: {PACKAGE}, {ver}, versionCode={code}, signer={SIGNER_SHA256}")
 
 
-def remote_preflight(tag, ver):
+def list_releases():
+    return json.loads(gh("release", "list", "--limit", "100", "--json",
+                         "tagName,isDraft,isPrerelease,isLatest", capture=True))
+
+
+def published_versions(releases):
+    versions = []
+    for item in releases:
+        if not item["isDraft"] and not item["isPrerelease"]:
+            match = re.search(r"\d+\.\d+\.\d+", item["tagName"])
+            if match:
+                versions.append(version_tuple(match.group()))
+    return versions
+
+
+def select_release_version(current, releases, requested=None):
+    """Increment once after publication; retain a previously prepared candidate."""
+    local = version_tuple(current)
+    versions = published_versions(releases)
+    latest = max(versions) if versions else None
+    require(latest is None or local >= latest,
+            "Local source is older than an already published release; update the source first")
+    if requested is not None:
+        selected = version_tuple(requested)
+        require(selected >= local, "Cannot decrease source version")
+        require(latest is None or selected > latest, "Requested version is already published")
+        return requested
+    if latest is None or local > latest:
+        return current  # A new/unpublished candidate: do not increment on retry.
+    major, minor, patch = local
+    patch += 1
+    if patch == 100:
+        minor += 1
+        patch = 0
+    if minor == 100:
+        major += 1
+        minor = 0
+    return f"{major}.{minor}.{patch}"
+
+
+def remote_preflight(tag, ver, releases=None):
     origin = git("remote", "get-url", "origin")
     require(origin.rstrip("/") in {f"https://github.com/{GITHUB}.git",
                                   f"https://github.com/{GITHUB}",
@@ -428,8 +468,8 @@ def remote_preflight(tag, ver):
     require(not git("diff", "--cached", "--name-only"), "Unrelated staged changes; unstage first")
     require(not git("ls-remote", "origin", "refs/tags/" + tag), "Release tag already exists")
     run(["gh", "auth", "status"])
-    releases = json.loads(gh("release", "list", "--limit", "100", "--json",
-                           "tagName,isDraft,isPrerelease,isLatest", capture=True))
+    if releases is None:
+        releases = list_releases()
     require(not any(r["tagName"] == tag for r in releases),
             "Release/draft already exists; refusing overwrite")
     for r in releases:
@@ -447,16 +487,19 @@ def main():
     for tool in ("git", "gh", "buildozer"):
         require(shutil.which(tool), f"Required tool not found: {tool}")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", help="Optional new version X.Y.Z; otherwise use config/version.py")
+    parser.add_argument("--version", help="Optional explicit X.Y.Z override; default increments after successful publication")
     parser.add_argument("--notes", help="Optional user-facing release notes")
     args = parser.parse_args()
     current, cfg = read_version(REPO)
-    ver = args.version or current
-    version_tuple(ver)
-    require(version_tuple(ver) >= version_tuple(current), "Cannot decrease source version")
+    releases = list_releases()
+    ver = select_release_version(current, releases, args.version)
     tag = "M12_OS" + ver
+    if current == ver:
+        print(f"Using prepared, unpublished version {ver}", flush=True)
+    else:
+        print(f"Selected next release version: {current} → {ver}", flush=True)
     print(f"\nM12 OS {ver} — one-command Android release\n", flush=True)
-    branch, start_head = remote_preflight(tag, ver)
+    branch, start_head = remote_preflight(tag, ver, releases=releases)
     env = clean_build_env()
     tools = sdk_tools(cfg)
     expected_version_code(ver, cfg["app"]["android.minapi"])

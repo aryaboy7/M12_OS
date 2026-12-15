@@ -62,6 +62,34 @@ class ReleaseWorkflowTests(unittest.TestCase):
                      "data/sounds/reminder.wav", "services/skills/music.py"):
             self.assertTrue(release.runtime_file(name))
 
+    @staticmethod
+    def published(ver):
+        return {"tagName": "M12_OS" + ver, "isDraft": False, "isPrerelease": False}
+
+    def test_automatic_increment_after_publish(self):
+        self.assertEqual(release.select_release_version("0.5.6", [self.published("0.5.6")]), "0.5.7")
+        self.assertEqual(release.select_release_version("0.5.99", [self.published("0.5.99")]), "0.6.0")
+
+    def test_retry_uses_same_unpublished_candidate(self):
+        self.assertEqual(release.select_release_version("0.5.6", [self.published("0.5.5")]), "0.5.6")
+        self.assertEqual(release.select_release_version("0.5.7", [self.published("0.5.6")]), "0.5.7")
+
+    def test_stale_local_source_refused(self):
+        with self.assertRaises(release.ReleaseError):
+            release.select_release_version("0.5.5", [self.published("0.5.6")])
+
+    def test_explicit_version_override(self):
+        self.assertEqual(release.select_release_version("0.5.6", [self.published("0.5.5")],
+                                                       requested="0.6.0"), "0.6.0")
+        with self.assertRaises(release.ReleaseError):
+            release.select_release_version("0.5.6", [self.published("0.5.6")], requested="0.5.6")
+
+    def test_draft_is_not_considered_published(self):
+        draft = dict(self.published("0.5.6"), isDraft=True)
+        self.assertEqual(release.select_release_version("0.5.6", [draft, self.published("0.5.5")]),
+                         "0.5.6")
+        # remote_preflight separately refuses a draft with this tag.
+
     def test_versions_read_and_compared(self):
         self.assertEqual(release.read_version(self.root)[0], "1.2.3")
         p = self.root / "buildozer.spec"

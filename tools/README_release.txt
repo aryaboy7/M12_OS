@@ -2,18 +2,24 @@ M12 OS — one-command release workflow
 ======================================
 One-time installation:
   cd ~/Documents/M12_OS
-  unzip -o ~/Downloads/M12_OS_One_Command_Release_v3.zip -d "$PWD"
+  unzip -o ~/Downloads/M12_OS_One_Command_Release_v4.zip -d "$PWD"
 
 From the activated M12 OS virtual environment:
   python tools/release.py
 
-It reads config/version.py and buildozer.spec. Both must match. For a future
-version, optionally use:
+It reads config/version.py and buildozer.spec. Both must match. It compares
+the current candidate against published stable GitHub releases and increments
+the patch number automatically only after the current version is published.
+A failed/cancelled attempt retains the same candidate on the next invocation.
+If an existing draft/tag would conflict, publication stops without overwrite.
+If local source is older than the published release, it refuses to release
+until the source is brought up to date. For an explicit version override use:
   python tools/release.py --version X.Y.Z --notes "What changed"
 
 No hardcoded release version. It will:
   1. Check the expected GitHub origin, current branch, auth and version.
-  2. Optionally update both source version declarations.
+  2. Automatically select the next version or reuse the unpublished candidate,
+     and update both source version declarations.
   3. Select source files and run the full pytest suite in an isolated copy.
   4. Automatically select Java 17 and already-installed stable SDK tools.
      Apply android.skip_update=True in the temporary build only.
@@ -61,5 +67,5 @@ Do not delete the repository's existing .buildozer directory. The workflow
 stops if the tested native dependency cache is missing or incompatible;
 upgrading native dependencies requires a separately validated toolchain.
 
-Preparation environment: 18 automated offline tests passed; actual Buildozer,
+Preparation environment: 23 automated offline tests passed; actual Buildozer,
 Android phone and GitHub publishing on your Zorin machine must still be tested.
