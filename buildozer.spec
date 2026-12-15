@@ -14,7 +14,7 @@ source.include_exts = py,kv,json,png,jpg,jpeg,atlas,wav,mp3,m4a,txt,aar,xml
 # Keep local development/build folders out of the APK.
 source.exclude_dirs = .git,.github,.venv,.buildozer,bin,backups,updates,__pycache__,current_phone_snapshot,phone_data_before_restore,recovered_m12_data,restore_payload
 
-version = 0.5.4
+version = 0.5.5
 
 # M12 Android dependencies.
 # sounddevice and numpy are intentionally NOT included:
@@ -49,7 +49,7 @@ android.add_src = android_src
 android.add_aars = android_libs/spotify-app-remote-release-0.8.0.aar
 
 # Spotify App Remote dependency.
-android.gradle_dependencies = com.google.code.gson:gson:2.10.1
+android.gradle_dependencies = com.google.code.gson:gson:2.10.1,androidx.core:core:1.13.1
 
 # Allow Gradle to resolve local AAR files copied into libs/.
 android.add_gradle_repositories = flatDir { dirs 'libs' }

@@ -490,6 +490,12 @@ class M12OS(App):
     # Stop services
     # -------------------------------------------------------------
     def on_stop(self):
+        try:
+            if self.screen_manager is not None and self.screen_manager.has_screen("ai"):
+                self.screen_manager.get_screen("ai").dispose_pending_photo()
+        except Exception:
+            pass
+
         if IS_LINUX:
             try:
                 Window.unbind(on_key_down=self.on_window_key_down)

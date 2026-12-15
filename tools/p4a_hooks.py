@@ -2,6 +2,18 @@ from pathlib import Path
 
 
 ANDROID_COMPONENTS = {
+    "com.m12os.m12os.M12PhotoFileProvider": """
+        <!-- Share only temporary camera outputs, never app data -->
+        <provider
+            android:name="com.m12os.m12os.M12PhotoFileProvider"
+            android:authorities="${applicationId}.m12photos"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/m12_photo_paths" />
+        </provider>
+""",
     "com.m12os.m12os.TimerAlarmReceiver": """
         <!-- M12 OS native Timer receiver -->
         <receiver
@@ -56,6 +68,16 @@ def before_apk_assemble(toolchain):
         raise RuntimeError(
             f"M12 manifest hook: generated manifest not found: {manifest}"
         )
+
+    # The hook also runs on reused distributions: ensure the resource
+    # exists even when the manifest component was installed earlier.
+    paths = manifest.parent / "res" / "xml" / "m12_photo_paths.xml"
+    paths.parent.mkdir(parents=True, exist_ok=True)
+    paths.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<paths><cache-path name="camera_outputs" path="m12_camera/" /></paths>\n',
+        encoding="utf-8",
+    )
 
     text = manifest.read_text(encoding="utf-8")
 

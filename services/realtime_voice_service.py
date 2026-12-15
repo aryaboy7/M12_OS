@@ -1,4 +1,5 @@
 import asyncio
+import concurrent.futures
 import base64
 import ctypes
 import ctypes.util
@@ -1575,9 +1576,12 @@ class RealtimeVoiceService:
         self,
         text,
         timeout=10.0,
+        *,
+        image_url=None,
+        respond=True,
     ):
         """
-        Send a text message through the same Realtime session.
+        Send text and an optional image through the same Realtime session.
         """
         if self._stop_event.is_set() or self._retired.is_set():
             return False
@@ -1586,6 +1590,10 @@ class RealtimeVoiceService:
 
         if not message:
             return False
+        if image_url is not None:
+            self._validate_image_url(image_url)
+        elif not respond:
+            raise ValueError("A photo is required for a context-only message.")
 
         if not self.is_conversation_active:
             self.start_text_session(
@@ -1618,24 +1626,68 @@ class RealtimeVoiceService:
                 "Realtime event loop is not available."
             )
 
-        future = asyncio.run_coroutine_threadsafe(
-            self._send_queue.put(
-                {
-                    "type": "text",
-                    "text": message,
-                }
-            ),
-            loop,
-        )
+        # For a photo, wait until its item has actually been sent to the
+        # WebSocket before clearing the preview or enabling the microphone.
+        request = {"type": "text", "text": message}
+        completion = None
+        if image_url is not None:
+            completion = concurrent.futures.Future()
+            request.update(image_url=image_url, respond=bool(respond), completion=completion)
 
-        future.result(
-            timeout=max(
-                1.0,
-                float(timeout),
-            )
-        )
+        future = asyncio.run_coroutine_threadsafe(self._send_queue.put(request), loop)
+        try:
+            future.result(timeout=max(1.0, float(timeout)))
+            if completion is not None:
+                deadline = time.monotonic() + max(1.0, float(timeout))
+                while not self._stop_event.is_set() and not self._retired.is_set():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("Photo send timed out.")
+                    try:
+                        return bool(completion.result(timeout=min(0.1, remaining)))
+                    except concurrent.futures.TimeoutError:
+                        continue
+                return False
+            return True
+        finally:
+            if not future.done():
+                future.cancel()
+            if completion is not None and not completion.done():
+                completion.cancel()
 
-        return True
+    @staticmethod
+    def _validate_image_url(image_url):
+        # The picker converts all supported input formats to a bounded JPEG.
+        prefix = "data:image/jpeg;base64,"
+        limit = 5 * 1024 * 1024
+        if not isinstance(image_url, str) or not image_url.startswith(prefix):
+            raise ValueError("Expected a prepared JPEG attachment.")
+        payload = image_url[len(prefix):]
+        if len(payload) > ((limit + 2) // 3) * 4:
+            raise ValueError("Photo is too large.")
+        try:
+            decoded = base64.b64decode(payload, validate=True)
+        except Exception:
+            raise ValueError("Invalid photo attachment.") from None
+        if not 3 < len(decoded) <= limit or not decoded.startswith(b"\xff\xd8\xff"):
+            raise ValueError("Invalid JPEG attachment.")
+
+    def start_conversation_with_photo(self, image_url, timeout=20.0):
+        """Send the explicitly approved image before enabling room listening."""
+        if self._stop_event.is_set() or self._retired.is_set():
+            return False
+        if self.is_conversation_active and not self._text_input_mode:
+            raise RuntimeError("Stop the current Voice session before asking about a photo.")
+        if not self.send_text(
+            "The user is attaching this photo and will ask a spoken question about it.",
+            timeout=timeout, image_url=image_url, respond=False,
+        ):
+            return False
+        # send_text used a mic-off session. The ordered WebSocket item is
+        # now sent; only this explicit Ask by Voice action enables the mic.
+        if self._stop_event.is_set() or self._retired.is_set():
+            return False
+        return self.start_conversation(timeout=timeout)
 
     def speak_local_answer(
         self,
@@ -2385,13 +2437,28 @@ class RealtimeVoiceService:
                 break
 
             if request.get("type") == "text":
-                await self._send_text_request(
-                    connection=connection,
-                    text=request.get(
-                        "text",
-                        "",
-                    ),
-                )
+                completion = request.get("completion")
+                if completion is not None and not completion.set_running_or_notify_cancel():
+                    continue
+                try:
+                    await self._send_text_request(
+                        connection=connection,
+                        text=request.get("text", ""),
+                        image_url=request.get("image_url"),
+                        respond=request.get("respond", True),
+                    )
+                    if completion is not None and not completion.done():
+                        completion.set_result(not self._stop_event.is_set())
+                except BaseException as error:
+                    if completion is not None and not completion.done():
+                        if isinstance(error, asyncio.CancelledError):
+                            completion.set_result(False)
+                        else:
+                            # A server error could include request content.
+                            completion.set_exception(RuntimeError("Photo send failed."))
+                    if request.get("image_url") is not None and not isinstance(error, asyncio.CancelledError):
+                        raise RuntimeError("Photo request failed.") from None
+                    raise
 
             elif request.get("type") == "local_speech":
                 await self._send_local_speech_request(
@@ -2402,39 +2469,26 @@ class RealtimeVoiceService:
                     ),
                 )
 
-    async def _send_text_request(
-        self,
-        connection,
-        text,
-    ):
+    async def _send_text_request(self, connection, text, image_url=None, respond=True):
+        if self._stop_event.is_set() or self._retired.is_set():
+            return
         message = str(text).strip()
-
         if not message:
             return
+        content = [{"type": "input_text", "text": message}]
+        if image_url is not None:
+            self._validate_image_url(image_url)
+            content.append({"type": "input_image", "image_url": image_url, "detail": "auto"})
 
         self._web_search_used_this_turn = False
         self._web_search_last_output = None
-
-        self._emit_status(
-            "Realtime answering..."
-        )
-
-        await connection.conversation.item.create(
-            item={
-                "type": "message",
-                "role": "user",
-                "content": [
-                    {
-                        "type": "input_text",
-                        "text": message,
-                    }
-                ],
-            }
-        )
-
-        await self._create_response_once(
-            connection
-        )
+        if respond:
+            self._emit_status("Realtime answering...")
+        await connection.conversation.item.create(item={
+            "type": "message", "role": "user", "content": content,
+        })
+        if respond and not self._stop_event.is_set():
+            await self._create_response_once(connection)
 
     async def _send_local_speech_request(
         self,
@@ -2960,6 +3014,7 @@ class RealtimeVoiceService:
                         f"{code}: {message}"
                     )
 
+                message = self._redact_image_error(message)
                 self._last_error = message
                 self._emit_error(
                     message
@@ -5343,10 +5398,18 @@ class RealtimeVoiceService:
             "[THINKING] Speech stopped."
         )
 
+    @staticmethod
+    def _redact_image_error(message):
+        text = str(message)
+        if "data:image/" in text.lower():
+            return "Realtime image request error (image data omitted)."
+        return text
+
     def _emit_error(
         self,
         message,
     ):
+        message = self._redact_image_error(message)
         if self.on_error is not None:
             try:
                 self.on_error(
@@ -5373,6 +5436,7 @@ class RealtimeVoiceService:
             f"{type(error).__name__}: {error}"
         )
 
+        message = self._redact_image_error(message)
         self._last_error = message
         self._emit_error(
             message

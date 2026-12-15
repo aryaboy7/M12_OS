@@ -24,7 +24,7 @@ from kivy.utils import escape_markup
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
 from kivy.uix.label import Label
-from kivy.uix.image import AsyncImage
+from kivy.uix.image import AsyncImage, Image
 from kivy.uix.gridlayout import GridLayout
 from kivy.uix.popup import Popup
 from kivy.uix.screenmanager import Screen
@@ -37,6 +37,7 @@ from services.ai_router import AIRouter
 from services.ai_session_memory import get_ai_session_memory
 from services.realtime_voice_service import RealtimeVoiceService
 from services.voice_service import VoiceService
+from services.photo_attachment import AndroidPhotoPicker, prepare_desktop_image
 from utils.system_header import create_system_header
 from utils.ui_scale import font, height, ai_layout
 
@@ -181,6 +182,11 @@ class AIScreen(Screen):
         self.realtime_answer_text = ""
         self.realtime_local_speech_active = False
         self.realtime_typed_request_active = False
+        self._pending_photo = None
+        self._photo_selecting = False
+        self._photo_sending = False
+        self._photo_disposed = False
+        self._photo_picker = None
 
         # Temporary Music Recognition recording popup.
         # This is UI-only state; the 7-second audio capture remains owned by
@@ -505,6 +511,36 @@ class AIScreen(Screen):
         root.add_widget(
             message_input_row
         )
+
+        # A small attachment toolbar and a preview row which is visible
+        # only when a picture is ready. No image is sent by selecting it.
+        photo_toolbar = BoxLayout(
+            orientation="horizontal", spacing=height(6), size_hint=(1, 0.065))
+        self.camera_btn = Button(text="Camera", font_size=ai_ui["message_button_font"])
+        self.gallery_btn = Button(text="Gallery", font_size=ai_ui["message_button_font"])
+        self.camera_btn.bind(on_release=lambda *_: self.open_photo_picker("camera"))
+        self.gallery_btn.bind(on_release=lambda *_: self.open_photo_picker("gallery"))
+        photo_toolbar.add_widget(self.camera_btn)
+        photo_toolbar.add_widget(self.gallery_btn)
+        root.add_widget(photo_toolbar)
+
+        self.photo_panel = BoxLayout(orientation="horizontal", spacing=height(5),
+                                     size_hint_y=None, height=0, opacity=0, disabled=True)
+        self.photo_preview = Image(size_hint_x=0.20, fit_mode="contain", nocache=True)
+        self.photo_label = Label(text="", size_hint_x=0.30,
+                                 font_size=ai_ui["message_button_font"],
+                                 halign="center", valign="middle")
+        self.photo_label.bind(size=lambda widget, size: setattr(widget, "text_size", size))
+        self.photo_voice_btn = Button(text="Ask by Voice", size_hint_x=0.30,
+                                     font_size=ai_ui["message_button_font"])
+        self.photo_remove_btn = Button(text="Remove", size_hint_x=0.20,
+                                      font_size=ai_ui["message_button_font"])
+        self.photo_voice_btn.bind(on_release=lambda *_: self.send_attached_photo(by_voice=True))
+        self.photo_remove_btn.bind(on_release=lambda *_: self.remove_pending_photo())
+        for widget in (self.photo_preview, self.photo_label, self.photo_voice_btn,
+                       self.photo_remove_btn):
+            self.photo_panel.add_widget(widget)
+        root.add_widget(self.photo_panel)
 
         # Initialize mode colors and the input hint only after
         # message_input exists.
@@ -3069,6 +3105,8 @@ class AIScreen(Screen):
                 "Ask M12 AI anything..."
             )
 
+        self._refresh_photo_controls()
+
     def get_system_status_text(self):
         if (
             self.manager
@@ -3217,6 +3255,7 @@ class AIScreen(Screen):
     def stop_realtime_voice(self):
         """One full Stop Voice path for Realtime, Control Mode and legacy TTS."""
         self._voice_generation += 1
+        self._photo_sending = False
         service, self.realtime_voice_service = self.realtime_voice_service, None
         local, self.voice_service = self.voice_service, None
         speech_queue, self.speech_queue = self.speech_queue, None
@@ -4325,6 +4364,247 @@ class AIScreen(Screen):
     # -------------------------------------------------------------
     # Typed message
     # -------------------------------------------------------------
+    def _photo_input_blocked(self):
+        return bool(
+            self.control_mode or getattr(self, "_photo_selecting", False)
+            or getattr(self, "_photo_sending", False)
+            or self.realtime_voice_connecting or self.realtime_typed_request_active
+            or self.ai_is_busy or self.voice_is_busy or self.speech_is_busy
+            or self.realtime_answer_active
+        )
+
+    def _refresh_photo_controls(self):
+        # Also usable by the headless Stop Voice tests, which do not build UI.
+        if not hasattr(self, "camera_btn"):
+            return
+        blocked = self._photo_input_blocked()
+        self.camera_btn.disabled = blocked
+        self.gallery_btn.disabled = blocked
+        photo = self._pending_photo
+        self.photo_panel.height = height(82) if photo else 0
+        self.photo_panel.opacity = 1 if photo else 0
+        self.photo_panel.disabled = photo is None
+        self.photo_voice_btn.disabled = blocked or photo is None
+        self.photo_remove_btn.disabled = self._photo_sending or self._photo_selecting
+        self.photo_preview.source = str(photo.path) if photo else ""
+        if photo:
+            self.photo_label.text = (
+                "Camera preview only" if photo.preview_only else "Photo attached"
+            )
+            if self.control_mode:
+                self.photo_label.text = "Switch to AI Mode"
+
+    def open_photo_picker(self, kind):
+        if self._photo_input_blocked():
+            return
+        # Do not continue listening while the user is in a camera/gallery app.
+        # A subsequent typed send remains microphone-off; Ask by Voice is explicit.
+        if self.realtime_voice_service is not None or self.continuous_voice:
+            self.stop_realtime_voice()
+        self._photo_selecting = True
+        self._refresh_photo_controls()
+        self.voice_btn.disabled = True
+        self.send_btn.disabled = True
+        try:
+            if platform == "android":
+                self._photo_picker = AndroidPhotoPicker(
+                    lambda photo, error: Clock.schedule_once(
+                        lambda dt: self._finish_photo_selection(photo, error), 0))
+                self._photo_picker.open(kind)
+            elif kind == "gallery":
+                self._open_desktop_gallery()
+            else:
+                self._open_desktop_camera()
+        except Exception:
+            self._finish_photo_selection(None, "Unable to open the selected photo source.")
+
+    def _open_desktop_gallery(self):
+        from kivy.uix.filechooser import FileChooserListView
+        chooser = FileChooserListView(
+            path=str(Path.home() / "Pictures" if (Path.home() / "Pictures").is_dir()
+                     else Path.home()),
+            filters=["*.jpg", "*.jpeg", "*.png", "*.webp", "*.bmp", "*.gif",
+                     "*.JPG", "*.JPEG", "*.PNG", "*.WEBP"])
+        layout = BoxLayout(orientation="vertical")
+        layout.add_widget(chooser)
+        actions = BoxLayout(size_hint_y=None, height=height(52), spacing=height(6))
+        attach = Button(text="Attach")
+        cancel = Button(text="Cancel")
+        actions.add_widget(attach)
+        actions.add_widget(cancel)
+        layout.add_widget(actions)
+        popup = Popup(title="Choose a picture", content=layout, size_hint=(0.9, 0.88))
+        selected = [False]
+
+        def select(*args):
+            if not chooser.selection or not Path(chooser.selection[0]).is_file():
+                return
+            selected[0] = True
+            popup.dismiss()
+            self._prepare_desktop_photo(chooser.selection[0])
+        attach.bind(on_release=select)
+        cancel.bind(on_release=lambda *_: popup.dismiss())
+        popup.bind(on_dismiss=lambda *_:
+                   None if selected[0] else self._finish_photo_selection(None, None))
+        popup.open()
+
+    def _open_desktop_camera(self):
+        # Kivy uses its installed webcam provider. No webcam is opened until
+        # the user presses Camera, and dismissal always stops it.
+        import tempfile
+        import os
+        from kivy.uix.camera import Camera
+        layout = BoxLayout(orientation="vertical")
+        camera = Camera(resolution=(1280, 720), play=True)
+        layout.add_widget(camera)
+        actions = BoxLayout(size_hint_y=None, height=height(52), spacing=height(6))
+        capture = Button(text="Take photo")
+        cancel = Button(text="Cancel")
+        actions.add_widget(capture)
+        actions.add_widget(cancel)
+        layout.add_widget(actions)
+        popup = Popup(title="Camera", content=layout, size_hint=(0.88, 0.88))
+        selected = [False]
+
+        def close(*args):
+            camera.play = False
+            if not selected[0]:
+                self._finish_photo_selection(None, None)
+
+        def take(*args):
+            if camera.texture is None:
+                self.show_voice_notice("Camera is not ready. Check the webcam.")
+                return
+            fd, path = tempfile.mkstemp(prefix="m12_capture_", suffix=".png")
+            os.close(fd)
+            try:
+                camera.texture.save(path, flipped=False)
+            except Exception:
+                Path(path).unlink(missing_ok=True)
+                popup.dismiss()
+                self.show_voice_notice("Could not capture a webcam picture.")
+                return
+            selected[0] = True
+            popup.dismiss()
+            self._prepare_desktop_photo(path, remove_source=True)
+
+        popup.bind(on_dismiss=close)
+        capture.bind(on_release=take)
+        cancel.bind(on_release=lambda *_: popup.dismiss())
+        popup.open()
+
+    def _prepare_desktop_photo(self, source, remove_source=False):
+        def decode():
+            photo, error = None, None
+            try:
+                photo = prepare_desktop_image(source)
+            except Exception:
+                error = "Could not prepare that picture. Select a supported image."
+            finally:
+                if remove_source:
+                    Path(source).unlink(missing_ok=True)
+            Clock.schedule_once(lambda dt: self._finish_photo_selection(photo, error), 0)
+        threading.Thread(target=decode, name="M12PhotoDecode", daemon=True).start()
+
+    def _finish_photo_selection(self, photo, error):
+        self._photo_selecting = False
+        self._photo_picker = None
+        if self._photo_disposed:
+            if photo is not None:
+                photo.remove()
+            return
+        if photo is not None:
+            self.remove_pending_photo()
+            self._pending_photo = photo
+            if photo.preview_only:
+                self.show_voice_notice("Camera preview attached. Install the v0.5.5 APK for full resolution.")
+            self.voice_status.text = "Photo attached. Press Send or Ask by Voice."
+        elif error:
+            self.show_voice_notice(error)
+            self.voice_status.text = error
+        self.set_controls_enabled(True)
+        self._refresh_photo_controls()
+
+    def remove_pending_photo(self):
+        photo = getattr(self, "_pending_photo", None)
+        self._pending_photo = None
+        if photo is not None:
+            photo.remove()
+        self._refresh_photo_controls()
+
+    def dispose_pending_photo(self):
+        self._photo_disposed = True
+        self.remove_pending_photo()
+
+    def send_attached_photo(self, question="", by_voice=False):
+        photo = getattr(self, "_pending_photo", None)
+        if photo is None or self._photo_input_blocked():
+            return
+        # If Voice was deliberately started after selecting a photo, stop
+        # the old microphone session before sending the picture.
+        if self.realtime_voice_active or self.continuous_voice:
+            self.stop_realtime_voice()
+        question = str(question or "").strip()
+        if not by_voice and not question:
+            question = "Describe this picture."
+        self._photo_sending = True
+        self.realtime_voice_connecting = bool(by_voice)
+        self.realtime_typed_request_active = not by_voice
+        self.ai_is_busy = not by_voice
+        self.voice_btn.text = "Stop Voice"
+        self.voice_status.text = "Sending photo..."
+        self.set_controls_enabled(False)
+        try:
+            service = self._get_realtime_service()
+            service.language = self.voice_language
+        except Exception:
+            self._photo_send_failed()
+            return
+
+        if not by_voice:
+            self.message_input.text = ""
+        generation = self._voice_generation
+
+        def worker():
+            try:
+                image = photo.data_url()
+                if by_voice:
+                    ok = service.start_conversation_with_photo(image)
+                else:
+                    ok = service.send_text(question, image_url=image)
+                if not ok:
+                    raise RuntimeError("Photo send stopped.")
+                self._schedule_voice_callback(
+                    lambda dt: self._photo_send_finished(photo, question, by_voice),
+                    generation=generation)
+            except Exception:
+                self._schedule_voice_callback(
+                    lambda dt: self._photo_send_failed(), generation=generation)
+
+        # Put the question in chat before the answer can arrive, but never
+        # store image bytes or the local photo path in conversation history.
+        self.append_message(speaker="You", message="[Photo attached]" +
+                            ((" " + question) if not by_voice else " (voice question)"))
+        threading.Thread(target=worker, name="M12PhotoSend", daemon=True).start()
+
+    def _photo_send_finished(self, photo, question, by_voice):
+        self._photo_sending = False
+        if self._pending_photo is photo:
+            self.remove_pending_photo()
+        if by_voice:
+            self._finish_realtime_started()
+            self.voice_status.text = "Photo sent. Ask your question now."
+        else:
+            self._refresh_photo_controls()
+
+    def _photo_send_failed(self):
+        self._photo_sending = False
+        # Retire the failed session: a late request may not resume or send again.
+        # Keep the prepared photo locally so the user can explicitly retry.
+        self.stop_realtime_voice()
+        self.show_voice_notice("Photo send failed or was stopped. You can retry.")
+        self.voice_status.text = "Photo send failed or was stopped."
+
     def send_message(
         self,
         instance=None,
@@ -4333,7 +4613,8 @@ class AIScreen(Screen):
             self.message_input.text.strip()
         )
 
-        if not user_message:
+        photo = getattr(self, "_pending_photo", None)
+        if not user_message and photo is None:
             return
 
         if AIActions.is_stop_voice_command(user_message):
@@ -4349,7 +4630,14 @@ class AIScreen(Screen):
             self.message_input.text = ""
             return
 
-        if self.voice_is_busy or self.ai_is_busy:
+        if self.voice_is_busy or self.ai_is_busy or getattr(self, "_photo_selecting", False):
+            return
+
+        if photo is not None:
+            if self.control_mode:
+                self.show_voice_notice("Switch to AI Mode to send a photo, or remove it.")
+                return
+            self.send_attached_photo(question=user_message)
             return
 
         self.message_input.text = ""
@@ -5044,6 +5332,7 @@ class AIScreen(Screen):
         self.back_btn.disabled = disabled
         self.mode_btn.disabled = False
         self.language_btn.disabled = False
+        self._refresh_photo_controls()
 
     # -------------------------------------------------------------
     # Append message
@@ -5247,6 +5536,7 @@ class AIScreen(Screen):
         if self.voice_is_busy or self.ai_is_busy:
             return
 
+        self.remove_pending_photo()
         self.continuous_voice = False
         self.voice_btn.text = "Voice"
 
