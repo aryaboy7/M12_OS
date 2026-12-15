@@ -377,12 +377,17 @@ class UpdaterScreen(Screen):
             self.install_btn.disabled = False
 
     def restart_app(self, instance):
-        self.set_status(
-            "Restarting M12 OS...\n\n"
-            "On Android, fully close and reopen app if restart does not happen."
-        )
+        if self.restart_btn.disabled:
+            return
+        self.restart_btn.disabled = True
+        self.set_status("Restarting M12 OS...", show_restart=True)
 
-        Clock.schedule_once(lambda dt: self.updater.restart_app(), 0.2)
+        def finish(ok, message):
+            if not ok:
+                self.restart_btn.disabled = False
+                self.set_status(message, show_restart=True)
+
+        Clock.schedule_once(lambda dt: self.updater.restart_app(on_result=finish), 0.2)
 
     def go_back(self, instance=None):
         self.manager.current = "settings"

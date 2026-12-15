@@ -209,6 +209,28 @@ class ReleaseWorkflowTests(unittest.TestCase):
         with self.assertRaises(release.ReleaseError):
             release.verify_apk_source(apk, self.hashes)
 
+    def test_native_restart_manifest_and_dex_required(self):
+        manifest = (
+            '  E: application (line=1)\n'
+            '    E: activity (line=2)\n'
+            '      A: android:name(0x01010003)="com.m12os.m12os.M12RestartActivity"\n'
+            '      A: android:exported(0x01010010)=(type 0x12)0x0\n'
+            '      A: android:process(0x01010011)=":m12_restart"\n'
+            '      A: android:taskAffinity(0x01010012)="com.m12os.m12os.restart"\n'
+        )
+        apk = self.make_apk()
+        with self.assertRaises(release.ReleaseError):
+            release.verify_restart_component(apk, manifest)  # class missing
+        with zipfile.ZipFile(apk, "a") as z:
+            z.writestr("classes2.dex", b"simulated DEX Lcom/m12os/m12os/M12RestartActivity;")
+        release.verify_restart_component(apk, manifest)
+        for invalid in (manifest.replace("0x12)0x0", "0x12)0xffffffff"),
+                        manifest.replace(":m12_restart", "main"),
+                        manifest.replace("com.m12os.m12os.restart", "com.m12os.m12os"),
+                        manifest.replace("M12RestartActivity", "MissingActivity")):
+            with self.subTest(manifest=invalid), self.assertRaises(release.ReleaseError):
+                release.verify_restart_component(apk, invalid)
+
     def test_wrong_signer_rejected(self):
         badging = "package: name='com.m12os.m12os' versionCode='102410203' versionName='1.2.3'\nnative-code: 'arm64-v8a'"
         cert = "Signer #1 certificate SHA-256 digest: " + "0" * 64

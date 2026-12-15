@@ -2,6 +2,17 @@ from pathlib import Path
 
 
 ANDROID_COMPONENTS = {
+    "com.m12os.m12os.M12RestartActivity": """
+        <!-- A visible, separate process relaunches the embedded interpreter. -->
+        <activity
+            android:name="com.m12os.m12os.M12RestartActivity"
+            android:enabled="true"
+            android:exported="false"
+            android:process=":m12_restart"
+            android:taskAffinity="${applicationId}.restart"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Material.NoActionBar" />
+""",
     "com.m12os.m12os.M12PhotoFileProvider": """
         <!-- Share only temporary camera outputs, never app data -->
         <provider

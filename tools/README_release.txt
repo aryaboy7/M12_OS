@@ -1,8 +1,6 @@
 M12 OS — one-command release workflow
 ======================================
-One-time installation:
-  cd ~/Documents/M12_OS
-  unzip -o ~/Downloads/M12_OS_One_Command_Release_v4.zip -d "$PWD"
+Installed by the M12-005 restart patch.
 
 From the activated M12 OS virtual environment:
   python tools/release.py
@@ -37,6 +35,8 @@ No hardcoded release version. It will:
      exactly matches the installed Buildozer template; other unexpected
      payload files are still refused.
      Check the update ZIP and create SHA256SUMS.txt.
+     If the native restart helper is present in source, also verify it is
+     unexported, uses a separate process/task, and is compiled in Android DEX.
   8. Ask for "PUBLISH X.Y.Z". Nothing is committed or pushed before this.
   9. Commit only selected code/version/test/release files, verify committed
      bytes, push the branch, and create a GitHub draft release.
@@ -67,5 +67,5 @@ Do not delete the repository's existing .buildozer directory. The workflow
 stops if the tested native dependency cache is missing or incompatible;
 upgrading native dependencies requires a separately validated toolchain.
 
-Preparation environment: 23 automated offline tests passed; actual Buildozer,
+Preparation environment: 24 release workflow regression tests passed; actual Buildozer,
 Android phone and GitHub publishing on your Zorin machine must still be tested.

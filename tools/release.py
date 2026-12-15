@@ -395,6 +395,41 @@ def verify_apk_source(apk, files, generated=None):
                     + ", ".join(sorted(expected - seen)))
 
 
+RESTART_CLASS = "com.m12os.m12os.M12RestartActivity"
+RESTART_JAVA = "android_src/com/m12os/m12os/M12RestartActivity.java"
+
+
+def verify_restart_component(apk, manifest):
+    """Reject a release missing the native restart helper or exposing it."""
+    lines = manifest.splitlines()
+    blocks = []
+    for i, line in enumerate(lines):
+        if re.match(r"^\s*E: activity(?:\s|$)", line):
+            indent = len(line) - len(line.lstrip())
+            end = i + 1
+            while end < len(lines):
+                item = lines[end]
+                if re.match(r"^\s*E:", item) and len(item) - len(item.lstrip()) <= indent:
+                    break
+                end += 1
+            blocks.append("\n".join(lines[i:end]))
+    activity = next((b for b in blocks if re.search(
+        r'android:name(?:\([^)]*\))?="com\.m12os\.m12os\.M12RestartActivity"', b)), None)
+    require(activity, "APK missing M12RestartActivity in AndroidManifest.xml")
+    require(re.search(r'android:exported(?:\([^)]*\))?=(?:\(type 0x12\))?(?:0x0|false)(?:\s|$)',
+                      activity), "M12RestartActivity must not be exported")
+    require(re.search(r'android:process(?:\([^)]*\))?="(?:com\.m12os\.m12os)?:m12_restart"',
+                      activity), "M12RestartActivity must use its separate process")
+    require(re.search(r'android:taskAffinity(?:\([^)]*\))?="com\.m12os\.m12os\.restart"',
+                      activity), "M12RestartActivity must use a separate task")
+    descriptor = b"Lcom/m12os/m12os/M12RestartActivity;"
+    with zipfile.ZipFile(apk) as z:
+        require(any(descriptor in z.read(name) for name in z.namelist()
+                    if re.fullmatch(r"classes(?:\d+)?\.dex", name)),
+                "M12RestartActivity was not compiled into Android DEX")
+    print("M12 native restart component verified")
+
+
 def verify_apk(apk, ver, tools, files, env, minapi=24, generated=None):
     badging = run([tools / "aapt", "dump", "badging", apk], capture=True, env=env)
     package = re.search(r"^package: name='([^']+)' versionCode='(\d+)' versionName='([^']+)'",
@@ -409,6 +444,10 @@ def verify_apk(apk, ver, tools, files, env, minapi=24, generated=None):
     require(hashes and {h.lower() for h in hashes} == {SIGNER_SHA256},
             "APK signing certificate differs from installed M12 OS")
     verify_apk_source(apk, files, generated)
+    if RESTART_JAVA in files:
+        manifest = run([tools / "aapt", "dump", "xmltree", apk, "AndroidManifest.xml"],
+                       capture=True, env=env)
+        verify_restart_component(apk, manifest)
     print(f"APK verified: {PACKAGE}, {ver}, versionCode={code}, signer={SIGNER_SHA256}")
 
 

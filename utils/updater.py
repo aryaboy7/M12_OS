@@ -351,9 +351,52 @@ class Updater:
             log.error(f"Install failed: {e}")
             return {"ok": False, "error": str(e)}
 
-    def restart_app(self):
-        python = os.sys.executable
-        args = [python] + os.sys.argv
+    def restart_app(self, on_result=None):
+        """Restart the app using its native Android activity, or exec on desktop.
 
-        log.info("Restarting M12 OS")
-        os.execv(python, args)
+        Report recoverable errors to the updater instead of terminating Android
+        when a source-only update has not installed the native helper yet.
+        """
+        from kivy.utils import platform
+
+        def report(ok, message):
+            if on_result is not None:
+                from kivy.clock import Clock
+                Clock.schedule_once(lambda dt: on_result(ok, message), 0)
+
+        if platform == "android":
+            try:
+                from android.runnable import run_on_ui_thread
+                from jnius import autoclass
+
+                @run_on_ui_thread
+                def restart_android():
+                    try:
+                        activity = autoclass("org.kivy.android.PythonActivity").mActivity
+                        if activity is None:
+                            raise RuntimeError("Android activity unavailable")
+                        helper = autoclass("com.m12os.m12os.M12RestartActivity")
+                        helper.requestRestart(activity)
+                        log.info("Android M12 restart helper launched")
+                        report(True, "Restarting M12 OS…")
+                    except Exception as error:
+                        log.error(f"Android restart unavailable: {error}")
+                        report(False,
+                            "Automatic restart is unavailable in this installed APK. "
+                            "Install the updated M12 OS APK over your existing app, "
+                            "or close M12 OS and reopen it manually. Do not clear app data.")
+
+                restart_android()
+            except Exception as error:
+                log.error(f"Android restart scheduling failed: {error}")
+                report(False, "Could not start Android restart. Close M12 OS and reopen it manually.")
+            return
+
+        try:
+            python = os.sys.executable
+            args = [python] + os.sys.argv
+            log.info("Restarting M12 OS")
+            os.execv(python, args)
+        except Exception as error:
+            log.error(f"Desktop restart failed: {error}")
+            report(False, "Could not restart M12 OS. Close and reopen it manually.")
