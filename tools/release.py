@@ -430,6 +430,47 @@ def verify_restart_component(apk, manifest):
     print("M12 native restart component verified")
 
 
+UPDATE_INSTALLER_JAVA = "android_src/com/m12os/m12os/M12UpdateInstaller.java"
+
+
+def verify_update_installer(apk, manifest, paths):
+    require(re.search(r'android:name(?:\([^)]*\))?="android\.permission\.REQUEST_INSTALL_PACKAGES"',
+                      manifest), "APK missing user-authorized install permission")
+    lines = manifest.splitlines()
+    block = None
+    for i, line in enumerate(lines):
+        if not re.match(r"^\s*E: provider(?:\s|$)", line):
+            continue
+        indent = len(line) - len(line.lstrip())
+        end = i + 1
+        while end < len(lines):
+            if re.match(r"^\s*E:", lines[end]) and len(lines[end]) - len(lines[end].lstrip()) <= indent:
+                break
+            end += 1
+        candidate = "\n".join(lines[i:end])
+        if re.search(r'android:name(?:\([^)]*\))?="com\.m12os\.m12os\.M12UpdateFileProvider"',
+                     candidate):
+            block = candidate
+            break
+    require(block, "APK missing the private update FileProvider")
+    require(re.search(r'android:exported(?:\([^)]*\))?=(?:\(type 0x12\))?(?:0x0|false)(?:\s|$)',
+                      block), "Update FileProvider must not be exported")
+    require(re.search(r'android:authorities(?:\([^)]*\))?="com\.m12os\.m12os\.m12updates"', block),
+            "Update FileProvider authority mismatch")
+    require(re.search(r'android:grantUriPermissions(?:\([^)]*\))?=(?:\(type 0x12\))?(?:0xffffffff|true)(?:\s|$)',
+                      block), "Update FileProvider does not grant temporary file access")
+    # No root-path/files-path/external-path or extra cache paths.
+    require(re.findall(r"^\s*E:\s*([\w-]+)", paths, re.M) == ["paths", "cache-path"]
+            and re.search(r'\bpath(?:\([^)]*\))?="m12_updates/"', paths),
+            "Update FileProvider must expose only m12_updates/ in app cache")
+    with zipfile.ZipFile(apk) as z:
+        dex = [z.read(n) for n in z.namelist() if re.fullmatch(r"classes(?:\d+)?\.dex", n)]
+        for name in ("M12UpdateInstaller", "M12UpdateFileProvider"):
+            desc = ("Lcom/m12os/m12os/" + name + ";").encode()
+            require(any(desc in raw for raw in dex), f"{name} was not compiled into DEX")
+    print("Private Android APK updater component verified")
+
+
 def verify_apk(apk, ver, tools, files, env, minapi=24, generated=None):
     badging = run([tools / "aapt", "dump", "badging", apk], capture=True, env=env)
     package = re.search(r"^package: name='([^']+)' versionCode='(\d+)' versionName='([^']+)'",
@@ -448,6 +489,12 @@ def verify_apk(apk, ver, tools, files, env, minapi=24, generated=None):
         manifest = run([tools / "aapt", "dump", "xmltree", apk, "AndroidManifest.xml"],
                        capture=True, env=env)
         verify_restart_component(apk, manifest)
+    if UPDATE_INSTALLER_JAVA in files:
+        manifest = run([tools / "aapt", "dump", "xmltree", apk, "AndroidManifest.xml"],
+                       capture=True, env=env)
+        paths = run([tools / "aapt", "dump", "xmltree", apk, "res/xml/m12_update_paths.xml"],
+                    capture=True, env=env)
+        verify_update_installer(apk, manifest, paths)
     print(f"APK verified: {PACKAGE}, {ver}, versionCode={code}, signer={SIGNER_SHA256}")
 
 

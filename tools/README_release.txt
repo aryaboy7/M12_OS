@@ -1,6 +1,6 @@
 M12 OS — one-command release workflow
 ======================================
-Installed by the M12-005 restart patch.
+Installed by the M12-006 Android APK updater patch.
 
 From the activated M12 OS virtual environment:
   python tools/release.py
@@ -37,6 +37,8 @@ No hardcoded release version. It will:
      Check the update ZIP and create SHA256SUMS.txt.
      If the native restart helper is present in source, also verify it is
      unexported, uses a separate process/task, and is compiled in Android DEX.
+     Also verify REQUEST_INSTALL_PACKAGES, the distinct non-exported APK
+     provider, its exact cache-only XML and installer/provider DEX classes.
   8. Ask for "PUBLISH X.Y.Z". Nothing is committed or pushed before this.
   9. Commit only selected code/version/test/release files, verify committed
      bytes, push the branch, and create a GitHub draft release.
@@ -52,10 +54,12 @@ was specified, changed version declarations remain as a local candidate.
 
 The APK is signed with the same existing Android debug certificate by design
 to preserve upgrade compatibility. It is not a new production signing setup.
-The GitHub ZIP is verified during publication; the legacy phone updater itself
-does not independently verify the checksum. In-app ZIP updates cannot add
-new Android Java/native manifest components; use the APK as an in-place upgrade
-where needed, never uninstall or clear data.
+The GitHub ZIP is verified during publication. New Android App Updates use
+the APK and checksums asset, check the installed signing certificate, and
+request Android's installation confirmation. Desktop updates still use ZIP.
+The first installation of the native APK installer uses the old source ZIP
+followed by a one-time direct GitHub APK browser handoff, with a local backup.
+Never uninstall or clear data.
 
 The release verifier uses an explicit source and archive allowlist, including
 only known built-in assets, not arbitrary local JSON/config files. It stops on
@@ -67,5 +71,5 @@ Do not delete the repository's existing .buildozer directory. The workflow
 stops if the tested native dependency cache is missing or incompatible;
 upgrading native dependencies requires a separately validated toolchain.
 
-Preparation environment: 24 release workflow regression tests passed; actual Buildozer,
+Preparation environment: 25 release workflow regression tests passed; actual Buildozer,
 Android phone and GitHub publishing on your Zorin machine must still be tested.

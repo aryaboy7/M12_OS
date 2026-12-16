@@ -1,3 +1,5 @@
+from threading import Thread
+
 from kivy.clock import Clock
 from kivy.core.window import Window
 from kivy.metrics import dp
@@ -31,6 +33,8 @@ class UpdaterScreen(Screen):
 
         self.latest_info = None
         self.downloaded_zip = None
+        self.downloaded_apk = None
+        self._busy = False
 
         root = BoxLayout(
             orientation="vertical",
@@ -70,11 +74,9 @@ class UpdaterScreen(Screen):
         self.status = Label(
             text=(
                 f"Current version: {VERSION}\n\n"
-                "Updater uses GitHub Releases.\n\n"
-                "Release tag example:\n"
-                "M12_OS0.4.17\n\n"
-                "ZIP asset example:\n"
-                "M12_OS0_4_17.zip"
+                + ("Check for a new Android APK. Updates are verified before Android asks you to install."
+                   if platform == "android"
+                   else "Check GitHub for a source ZIP update.")
             ),
             font_size=text_font(),
             size_hint_y=None,
@@ -108,7 +110,7 @@ class UpdaterScreen(Screen):
         self.update_content.add_widget(check_btn)
 
         self.download_btn = Button(
-            text="2. Download ZIP",
+            text="2. Download and Install APK" if platform == "android" else "2. Download ZIP",
             font_size=button_font(),
             size_hint=(1, None),
             height=self._action_height(),
@@ -120,7 +122,7 @@ class UpdaterScreen(Screen):
         self.update_content.add_widget(self.download_btn)
 
         self.install_btn = Button(
-            text="3. Install ZIP",
+            text="3. Install APK / Retry" if platform == "android" else "3. Install ZIP",
             font_size=button_font(),
             size_hint=(1, None),
             height=self._action_height(),
@@ -257,101 +259,196 @@ class UpdaterScreen(Screen):
 
         Clock.schedule_once(reveal, 0.1)
 
-    def check_update(self, instance):
-        self.set_status("Checking latest GitHub Release...")
+    def _work(self, operation, complete):
+        """Run network and backup operations off the Kivy UI thread."""
+        def run():
+            try:
+                result = operation()
+            except Exception as error:
+                result = {"ok": False, "error": str(error)}
+            Clock.schedule_once(lambda dt: complete(result), 0)
+        Thread(target=run, daemon=True).start()
 
+    def _set_busy(self, busy):
+        self._busy = busy
+        self.check_btn.disabled = busy
+
+    def check_update(self, instance):
+        if self._busy:
+            return
+        self._set_busy(True)
+        self.latest_info = None
+        self.downloaded_zip = None
+        self.downloaded_apk = None
+        self.set_status("Checking latest GitHub Release...")
         self.download_btn.disabled = True
         self.install_btn.disabled = True
         self.restart_btn.disabled = True
+        self._work(self.updater.check, self._show_check_result)
 
-        Clock.schedule_once(lambda dt: self._do_check(), 0.1)
-
-    def _do_check(self):
-        info = self.updater.check()
+    def _show_check_result(self, info):
+        self._set_busy(False)
         self.latest_info = info
-
         if info.get("error"):
-            self.set_status(
-                "Update check failed:\n\n"
-                + info.get("error", "Unknown error")
-            )
+            self.set_status("Update check failed:\n\n" + info["error"])
             return
 
         remote = info.get("version", "unknown")
         tag = info.get("tag", "")
         asset = info.get("asset_name", "")
         message = info.get("notes") or info.get("message") or ""
+        installed = info.get("installed_apk")
+        current = f"Current version: {VERSION}"
+        if installed and installed != VERSION:
+            current += f"\nInstalled APK: {installed}"
 
         if info.get("update_available"):
+            instruction = ("Press Download and Install APK."
+                           if info.get("asset_kind") == "apk" else "Press Download ZIP.")
             self.set_status(
                 "Update Available\n\n"
-                f"Current: {VERSION}\n"
-                f"Latest: {remote}\n\n"
-                f"Tag:\n{tag}\n\n"
-                f"Asset:\n{asset}\n\n"
-                f"{message}\n\n"
-                "Press Download ZIP."
+                f"{current}\nLatest: {remote}\n\n"
+                f"Tag:\n{tag}\n\nAsset:\n{asset}\n\n"
+                f"{message}\n\n{instruction}"
             )
             self.download_btn.disabled = False
         else:
             self.set_status(
                 "No update available.\n\n"
-                f"Current: {VERSION}\n"
-                f"Latest: {remote}\n\n"
-                f"Tag:\n{tag}\n\n"
-                f"Asset:\n{asset}"
+                f"{current}\nLatest: {remote}\n\nTag:\n{tag}"
             )
 
     def download_update(self, instance):
-        if not self.latest_info:
+        if self._busy:
+            return
+        if not self.latest_info or not self.latest_info.get("update_available"):
             self.set_status("Check latest release first.")
             return
-
-        file_url = self.latest_info.get("file_url")
-
-        if not file_url:
-            self.set_status(
-                "No ZIP asset found in latest GitHub Release.\n\n"
-                "Release must contain asset like:\n"
-                "M12_OS0_4_17.zip"
-            )
+        info = self.latest_info
+        if not info.get("file_url"):
+            self.set_status("No compatible update asset found.")
+            return
+        self._set_busy(True)
+        self.download_btn.disabled = True
+        self.install_btn.disabled = True
+        if info.get("asset_kind") == "apk":
+            if not self.updater.has_native_apk_installer():
+                self.set_status(
+                    "Preparing your data backup for the one-time Android upgrade..."
+                )
+                self._work(
+                    lambda: self.updater.prepare_apk_bootstrap(info),
+                    lambda result: self._apk_prepared(result, bootstrap=True),
+                )
+                return
+            self.set_status("Downloading update APK... 0%")
+            def progress(percent):
+                Clock.schedule_once(lambda dt: self._show_apk_progress(percent), 0)
+            self._work(lambda: self.updater.download_apk(info, progress=progress),
+                       self._apk_downloaded)
             return
 
         self.set_status("Downloading update ZIP...")
-        self.download_btn.disabled = True
+        self._work(lambda: self.updater.download(info["file_url"]), self._zip_downloaded)
 
-        Clock.schedule_once(lambda dt: self._do_download(file_url), 0.1)
+    def _show_apk_progress(self, percent):
+        if self._busy and self.downloaded_apk is None:
+            self.status.text = f"Downloading update APK... {percent}%"
 
-    def _do_download(self, file_url):
-        result = self.updater.download(file_url)
-
+    def _zip_downloaded(self, result):
+        self._set_busy(False)
         if result.get("ok"):
             self.downloaded_zip = result.get("path")
             filename = self.downloaded_zip.split("/")[-1]
-
-            self.set_status(
-                "Download complete.\n\n"
-                f"File:\n{filename}\n\n"
-                "Press Install ZIP."
-            )
-
+            self.set_status(f"Download complete.\n\nFile:\n{filename}\n\nPress Install ZIP.",
+                            show_restart=True)
             self.install_btn.disabled = False
         else:
-            self.set_status(
-                "Download failed:\n\n"
-                + result.get("error", "Unknown error")
-            )
-
+            self.set_status("Download failed:\n\n" + result.get("error", "Unknown error"))
             self.download_btn.disabled = False
 
+    def _apk_downloaded(self, result):
+        if not result.get("ok"):
+            self._set_busy(False)
+            self.download_btn.disabled = False
+            self.set_status("APK download failed:\n\n" + result.get("error", "Unknown error"))
+            return
+        self.downloaded_apk = result
+        if not self._on_updater_screen():
+            self._set_busy(False)
+            self.install_btn.disabled = False
+            self.set_status("APK downloaded and checksummed. Return to install it.", show_restart=True)
+            return
+        # One explicit button initiates download, verification, backup and the
+        # Android confirmation dialog; no second download/visit to GitHub.
+        self._prepare_apk_install()
+
+    def _on_updater_screen(self):
+        return self.manager is not None and self.manager.current == self.name
+
+    def _prepare_apk_install(self):
+        self._set_busy(True)
+        self.install_btn.disabled = True
+        self.set_status("Verifying APK package, signature and version, and backing up your data...")
+        info, downloaded = self.latest_info, self.downloaded_apk
+        self._work(lambda: self.updater.prepare_apk_install(info, downloaded),
+                   self._apk_prepared)
+
+    def _apk_prepared(self, result, bootstrap=False):
+        if not result.get("ok"):
+            self._set_busy(False)
+            self.download_btn.disabled = False
+            self.install_btn.disabled = self.downloaded_apk is None
+            self.set_status("Update preparation failed:\n\n" + result.get("error", "Unknown error"))
+            return
+        if not self._on_updater_screen():
+            self._set_busy(False)
+            self.download_btn.disabled = False
+            self.install_btn.disabled = self.downloaded_apk is None
+            self.set_status("Ready to update. Return to App Update to continue.")
+            return
+        self.updater.launch_apk_install(
+            self.latest_info, self.downloaded_apk,
+            self._apk_install_result, bootstrap=bootstrap)
+
+    def _apk_install_result(self, result):
+        self._set_busy(False)
+        # The system may be cancelled; never report installation success until
+        # the next application launch reports its actual installed APK version.
+        self.install_btn.disabled = self.downloaded_apk is None
+        self.download_btn.disabled = False
+        self.restart_btn.disabled = True
+        if not result.get("ok"):
+            self.set_status("Could not open Android installer:\n\n"
+                            + result.get("error", "Unknown error"), show_restart=True)
+        elif result.get("stage") == "permission":
+            self.set_status("Allow M12 OS to install apps in Android Settings. "
+                            "Return here and press Install APK / Retry. "
+                            "Your verified download is retained.", show_restart=True)
+        elif result.get("stage") == "bootstrap":
+            self.set_status("One-time upgrade: the official APK was opened in your browser. "
+                            "Confirm the download and Android Update prompt, then tap Open. "
+                            "Your data backup is retained on the phone.", show_restart=True)
+        elif result.get("stage") == "installer":
+            self.set_status("Android installer opened. Confirm Update, then tap Open if offered. "
+                            "If cancelled, select Install APK / Retry.", show_restart=True)
+        else:
+            self.set_status("Unknown installer response. Retry the update.", show_restart=True)
+
     def install_update(self, instance):
+        if self._busy:
+            return
+        if self.latest_info and self.latest_info.get("asset_kind") == "apk":
+            if self.downloaded_apk is None:
+                self.set_status("Download the APK first.")
+                return
+            self._prepare_apk_install()
+            return
         self.set_status(
             "Installing update...\n\n"
             "Creating backup first."
         )
-
         self.install_btn.disabled = True
-
         Clock.schedule_once(lambda dt: self._do_install(), 0.1)
 
     def _do_install(self):

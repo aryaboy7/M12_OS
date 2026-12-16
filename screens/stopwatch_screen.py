@@ -1,17 +1,18 @@
 from kivy.clock import Clock
+from kivy.core.text import Label as CoreLabel
 from kivy.uix.screenmanager import Screen
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
 from kivy.uix.label import Label
 
 from utils.logger import log
+from utils.stopwatch import Stopwatch, format_stopwatch
 from utils.system_header import create_system_header
 from utils.ui_scale import (
     device_profile,
     button_font,
     text_font,
     clock_time_font,
-    button_height,
     padding_size,
     spacing_size,
 )
@@ -35,8 +36,7 @@ class StopwatchScreen(Screen):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
 
-        self.running = False
-        self.elapsed = 0.0
+        self._watch = Stopwatch()
 
         root = BoxLayout(
             orientation="vertical",
@@ -53,13 +53,14 @@ class StopwatchScreen(Screen):
         root.add_widget(self.system_header)
 
         self.time_label = Label(
-            text="00:00.00",
+            text=format_stopwatch(0),
             font_size=stopwatch_time_font(),
             bold=True,
             size_hint=(1, 0.62),
             halign="center",
             valign="middle",
         )
+        self.time_label.bind(width=self._fit_time)
         root.add_widget(self.time_label)
 
         controls = BoxLayout(
@@ -125,24 +126,51 @@ class StopwatchScreen(Screen):
     def on_leave(self):
         Clock.unschedule(self.update)
 
+    @property
+    def running(self):
+        return self._watch.running
+
+    @property
+    def elapsed(self):
+        return self._watch.elapsed
+
+    def _fit_time(self, *_):
+        # Measure once on resize or when hours appear. Stable sizing avoids
+        # a jump on every tick and keeps three-digit hours visible too.
+        label = self.time_label
+        size = stopwatch_time_font()
+        sample = "".join("8" if ch.isdigit() else ch for ch in label.text)
+        metrics = CoreLabel(font_name=label.font_name, font_size=size, bold=label.bold)
+        width, _ = metrics.get_extents(sample)
+        label.font_size = max(1, min(size, int(size * label.width * 0.96 / max(1, width))))
+
     def update(self, dt):
-        if self.running:
-            self.elapsed += dt
+        text = format_stopwatch(self.elapsed)
+        changed_length = len(text) != len(self.time_label.text)
+        self.time_label.text = text
+        if changed_length:
+            self._fit_time()
 
-        minutes = int(self.elapsed // 60)
-        seconds = int(self.elapsed % 60)
-        hundredths = int((self.elapsed - int(self.elapsed)) * 100)
+    def start_stopwatch(self, instance=None):
+        self._watch.start()
+        self.start_btn.text = "Stop"
+        self.update(0)
+        log.info("Stopwatch: started")
 
-        self.time_label.text = f"{minutes:02}:{seconds:02}.{hundredths:02}"
+    def stop_stopwatch(self, instance=None):
+        self._watch.pause()
+        self.start_btn.text = "Start"
+        self.update(0)
+        log.info("Stopwatch: stopped")
 
     def start_stop(self, instance):
-        self.running = not self.running
-        self.start_btn.text = "Stop" if self.running else "Start"
-        log.info(f"Stopwatch: {'started' if self.running else 'stopped'}")
+        if self.running:
+            self.stop_stopwatch()
+        else:
+            self.start_stopwatch()
 
     def reset(self, instance):
-        self.running = False
-        self.elapsed = 0.0
+        self._watch.reset()
         self.start_btn.text = "Start"
         self.update(0)
         log.info("Stopwatch: reset")

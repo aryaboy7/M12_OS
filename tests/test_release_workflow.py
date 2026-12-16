@@ -231,6 +231,34 @@ class ReleaseWorkflowTests(unittest.TestCase):
             with self.subTest(manifest=invalid), self.assertRaises(release.ReleaseError):
                 release.verify_restart_component(apk, invalid)
 
+    def test_native_apk_installer_private_provider_permission_and_dex(self):
+        manifest = (
+            '  E: uses-permission (line=1)\n'
+            '    A: android:name(0x01010003)="android.permission.REQUEST_INSTALL_PACKAGES"\n'
+            '  E: application (line=2)\n'
+            '    E: provider (line=3)\n'
+            '      A: android:name(0x01010003)="com.m12os.m12os.M12UpdateFileProvider"\n'
+            '      A: android:exported(0x01010010)=(type 0x12)0x0\n'
+            '      A: android:authorities(0x01010018)="com.m12os.m12os.m12updates"\n'
+            '      A: android:grantUriPermissions(0x0101001b)=(type 0x12)0xffffffff\n'
+        )
+        paths = 'E: paths (line=1)\n  E: cache-path (line=2)\n    A: path="m12_updates/"\n'
+        apk = self.make_apk()
+        with self.assertRaises(release.ReleaseError):
+            release.verify_update_installer(apk, manifest, paths)
+        with zipfile.ZipFile(apk, "a") as z:
+            z.writestr("classes.dex", b"Lcom/m12os/m12os/M12UpdateInstaller; Lcom/m12os/m12os/M12UpdateFileProvider;")
+        release.verify_update_installer(apk, manifest, paths)
+        for invalid in (
+            manifest.replace("REQUEST_INSTALL_PACKAGES", "WRONG_PERMISSION"),
+            manifest.replace("0x12)0x0\n", "0x12)0xffffffff\n"),
+            manifest.replace("m12updates", "m12photos"),
+        ):
+            with self.assertRaises(release.ReleaseError):
+                release.verify_update_installer(apk, invalid, paths)
+        with self.assertRaises(release.ReleaseError):
+            release.verify_update_installer(apk, manifest, paths.replace("m12_updates/", "/"))
+
     def test_wrong_signer_rejected(self):
         badging = "package: name='com.m12os.m12os' versionCode='102410203' versionName='1.2.3'\nnative-code: 'arm64-v8a'"
         cert = "Signer #1 certificate SHA-256 digest: " + "0" * 64

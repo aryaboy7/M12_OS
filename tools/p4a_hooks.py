@@ -2,6 +2,18 @@ from pathlib import Path
 
 
 ANDROID_COMPONENTS = {
+    "com.m12os.m12os.M12UpdateFileProvider": """
+        <!-- Verified APKs only; never expose personal data or backups. -->
+        <provider
+            android:name="com.m12os.m12os.M12UpdateFileProvider"
+            android:authorities="${applicationId}.m12updates"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/m12_update_paths" />
+        </provider>
+""",
     "com.m12os.m12os.M12RestartActivity": """
         <!-- A visible, separate process relaunches the embedded interpreter. -->
         <activity
@@ -90,6 +102,12 @@ def before_apk_assemble(toolchain):
         encoding="utf-8",
     )
 
+    update_paths = paths.parent / "m12_update_paths.xml"
+    update_paths.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<paths><cache-path name="verified_updates" path="m12_updates/" /></paths>\n',
+        encoding="utf-8",
+    )
     text = manifest.read_text(encoding="utf-8")
 
     missing = [

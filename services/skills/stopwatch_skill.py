@@ -3,6 +3,7 @@ from typing import Any
 
 from services.skills.base_skill import BaseSkill, SkillResult
 from services.skills.activity_context import ActivityContext
+from utils.stopwatch import format_stopwatch
 
 
 class StopwatchSkill(BaseSkill):
@@ -50,6 +51,7 @@ class StopwatchSkill(BaseSkill):
         "сбрось секундомер", "обнули секундомер",
     }
     STATUS = {
+        "stopwatch status",
         "stopwatch time",
         "what is the stopwatch time",
         "what time is it now in stopwatch",
@@ -506,7 +508,7 @@ class StopwatchSkill(BaseSkill):
 
         label = getattr(screen, "time_label", None)
         text = getattr(label, "text", "") if label is not None else ""
-        match = re.search(r"(?:(\d+):)?(\d{1,2}):(\d{2})(?:\.(\d+))?", str(text))
+        match = re.search(r"(?:(\d+):)?(\d+):(\d{2})(?:\.(\d+))?", str(text))
         if match:
             return (
                 int(match.group(1) or 0) * 3600
@@ -518,11 +520,7 @@ class StopwatchSkill(BaseSkill):
 
     @staticmethod
     def _format_elapsed(seconds: float) -> str:
-        total = max(0.0, float(seconds))
-        hours = int(total // 3600)
-        minutes = int((total % 3600) // 60)
-        secs = total % 60
-        return f"{hours:02d}:{minutes:02d}:{secs:05.2f}"
+        return format_stopwatch(seconds)
 
     @staticmethod
     def _result(ok: bool, success: str, failure: str, action: str) -> SkillResult:

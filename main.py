@@ -1,5 +1,11 @@
 import sys
 import subprocess
+from pathlib import Path
+
+# M12-006: restore any app-directory files missing after a signed APK
+# replacement, before importing settings, notes, alarms or other services.
+from utils.apk_update_backup import restore_on_android_startup
+restore_on_android_startup(Path(__file__).resolve().parent)
 
 from kivy.config import Config
 

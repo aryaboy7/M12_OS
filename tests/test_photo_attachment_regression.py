@@ -297,8 +297,13 @@ class AndroidManifestTests(unittest.TestCase):
             hook.before_apk_assemble(toolchain)
             android = "{http://schemas.android.com/apk/res/android}"
             providers = ElementTree.parse(manifest).findall("./application/provider")
-            self.assertEqual(len(providers), 1)
-            provider = providers[0]
+            # The APK installer has its own separately scoped provider.
+            # The camera must still have exactly one private provider.
+            photo_providers = [p for p in providers if p.attrib.get(android+"name")
+                               == "com.m12os.m12os.M12PhotoFileProvider"]
+            self.assertEqual(len(photo_providers), 1)
+            provider = photo_providers[0]
+            self.assertEqual(provider.attrib[android+"authorities"], "${applicationId}.m12photos")
             self.assertEqual(provider.attrib[android+"exported"], "false")
             self.assertEqual(provider.attrib[android+"grantUriPermissions"], "true")
             paths = ElementTree.parse(main/"res/xml/m12_photo_paths.xml").getroot()

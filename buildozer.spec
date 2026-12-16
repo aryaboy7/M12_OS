@@ -14,7 +14,7 @@ source.include_exts = py,kv,json,png,jpg,jpeg,atlas,wav,mp3,m4a,txt,aar,xml
 # Keep local development/build folders out of the APK.
 source.exclude_dirs = .git,.github,.venv,.buildozer,bin,backups,updates,__pycache__,current_phone_snapshot,phone_data_before_restore,recovered_m12_data,restore_payload
 
-version = 0.5.12
+version = 0.5.13
 
 # M12 Android dependencies.
 # sounddevice and numpy are intentionally NOT included:
@@ -30,7 +30,7 @@ fullscreen = 0
 # FOREGROUND_SERVICE + FOREGROUND_SERVICE_MICROPHONE allow the native
 # M12 Voice foreground service to keep an active microphone conversation
 # eligible when the Kivy activity moves to the Android background.
-android.permissions = INTERNET,RECORD_AUDIO,READ_MEDIA_AUDIO,READ_MEDIA_VIDEO,READ_MEDIA_IMAGES,READ_CONTACTS,POST_NOTIFICATIONS,SCHEDULE_EXACT_ALARM,USE_FULL_SCREEN_INTENT,VIBRATE,WAKE_LOCK,MODIFY_AUDIO_SETTINGS,FOREGROUND_SERVICE,FOREGROUND_SERVICE_MICROPHONE
+android.permissions = INTERNET,RECORD_AUDIO,READ_MEDIA_AUDIO,READ_MEDIA_VIDEO,READ_MEDIA_IMAGES,READ_CONTACTS,POST_NOTIFICATIONS,SCHEDULE_EXACT_ALARM,USE_FULL_SCREEN_INTENT,VIBRATE,WAKE_LOCK,MODIFY_AUDIO_SETTINGS,FOREGROUND_SERVICE,FOREGROUND_SERVICE_MICROPHONE,REQUEST_INSTALL_PACKAGES
 
 android.api = 35
 android.minapi = 24
