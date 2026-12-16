@@ -9,7 +9,7 @@ mkdir -p /tmp/m12-empty-pkgconfig
 export PKG_CONFIG_PATH=/tmp/m12-empty-pkgconfig
 export PKG_CONFIG_LIBDIR=/tmp/m12-empty-pkgconfig
 
-PROJECT_ROOT="$HOME/Documents/M12_OS"
+PROJECT_ROOT="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$PROJECT_ROOT"
 
 echo "========================================"
