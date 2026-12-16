@@ -4,6 +4,7 @@ from kivy.uix.screenmanager import Screen
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
 from kivy.uix.label import Label
+from kivy.utils import platform
 
 from utils.logger import log
 from utils.stopwatch import Stopwatch, format_stopwatch
@@ -36,7 +37,7 @@ class StopwatchScreen(Screen):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
 
-        self._watch = Stopwatch()
+        self._watch = Stopwatch.for_android() if platform == "android" else Stopwatch()
 
         root = BoxLayout(
             orientation="vertical",
@@ -53,7 +54,7 @@ class StopwatchScreen(Screen):
         root.add_widget(self.system_header)
 
         self.time_label = Label(
-            text=format_stopwatch(0),
+            text=format_stopwatch(self.elapsed),
             font_size=stopwatch_time_font(),
             bold=True,
             size_hint=(1, 0.62),
@@ -69,7 +70,7 @@ class StopwatchScreen(Screen):
         )
 
         self.start_btn = Button(
-            text="Start",
+            text="Stop" if self.running else "Start",
             font_size=button_font(),
             background_normal="",
             background_color=(0.12, 0.20, 0.35, 1),
@@ -119,7 +120,12 @@ class StopwatchScreen(Screen):
 
     def on_enter(self):
         log.info("Stopwatch: opened")
+        self.resume_display()
+
+    def resume_display(self):
+        """Refresh after unlock without starting or stopping the stopwatch."""
         Clock.unschedule(self.update)
+        self.start_btn.text = "Stop" if self.running else "Start"
         Clock.schedule_interval(self.update, 0.05)
         self.update(0)
 

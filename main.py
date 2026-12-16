@@ -307,6 +307,12 @@ class M12OS(App):
                     1.0,
                 )
 
+    def on_resume(self):
+        # Kivy already pauses the UI on lock. Redraw only a visible stopwatch.
+        manager = getattr(self, "screen_manager", None)
+        if platform == "android" and manager and manager.current == "stopwatch":
+            manager.get_screen("stopwatch").resume_display()
+
     def _restore_android_native_alarms(self, dt=0):
         """Re-register saved Calendar events and Clock alarms on Android."""
         if platform != "android":
