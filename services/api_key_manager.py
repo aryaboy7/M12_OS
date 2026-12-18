@@ -160,7 +160,7 @@ class APIKeyManager:
                 ensure_ascii=False,
                 indent=2,
             )
-            file.write("\\n")
+            file.write("\n")
 
         try:
             os.chmod(temporary, 0o600)
