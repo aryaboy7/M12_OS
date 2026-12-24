@@ -335,6 +335,11 @@ class RealtimeVoiceService:
         self._last_transcript_text = ""
         self._last_transcript_time = 0.0
 
+        # M12-010: on Linux, an explicitly attached picture is the subject
+        # of the next answer, not a request to download other images.
+        self._focus_photo_questions = kivy_platform == "linux"
+        self._photo_response_pending = False
+
         # Realtime function-tool state.
         self._pending_tool_followup = False
 
@@ -1508,6 +1513,7 @@ class RealtimeVoiceService:
             self._response_transcript = ""
             self._user_transcript = ""
             self._response_in_progress = False
+            self._photo_response_pending = False
             self._pending_tool_followup = False
             self._local_speech_response = False
             self._local_echo_suppress_until = 0.0
@@ -1899,6 +1905,7 @@ class RealtimeVoiceService:
                 # Reset only transient Realtime state; keep the user's
                 # conversation/listening preference so reconnect can resume.
                 self._response_in_progress = False
+                self._photo_response_pending = False
                 self._pending_tool_followup = False
                 self._assistant_speaking.clear()
                 self._echo_paused_microphone = False
@@ -2475,9 +2482,17 @@ class RealtimeVoiceService:
         message = str(text).strip()
         if not message:
             return
-        content = [{"type": "input_text", "text": message}]
         if image_url is not None:
             self._validate_image_url(image_url)
+            if getattr(self, "_focus_photo_questions", False):
+                message = (
+                    "Use the image attached to this message as the visual evidence. "
+                    "Analyze the actual picture; do not search for or display other pictures. "
+                    "If the user has not asked a question yet, wait for their spoken question. "
+                    "User message: " + message
+                )
+        content = [{"type": "input_text", "text": message}]
+        if image_url is not None:
             content.append({"type": "input_image", "image_url": image_url, "detail": "auto"})
 
         self._web_search_used_this_turn = False
@@ -2487,6 +2502,11 @@ class RealtimeVoiceService:
         await connection.conversation.item.create(item={
             "type": "message", "role": "user", "content": content,
         })
+        # A typed image question or the first spoken question after an
+        # explicit Ask by Voice must answer from the image itself.
+        self._photo_response_pending = bool(
+            image_url is not None and getattr(self, "_focus_photo_questions", False)
+        )
         if respond and not self._stop_event.is_set():
             await self._create_response_once(connection)
 
@@ -2572,7 +2592,13 @@ class RealtimeVoiceService:
         self._response_in_progress = True
 
         try:
-            await connection.response.create()
+            if getattr(self, "_photo_response_pending", False):
+                # Scope the restriction to this one response. Normal timer,
+                # image search and other skills remain available afterwards.
+                await connection.response.create(response={"tool_choice": "none"})
+                self._photo_response_pending = False
+            else:
+                await connection.response.create()
             return True
         except Exception:
             self._response_in_progress = False

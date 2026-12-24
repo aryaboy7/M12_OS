@@ -1,7 +1,13 @@
 """Private, temporary photo attachments. No network requests in this module."""
 import base64
+import io
 import os
+import re
+import shutil
+import subprocess
 import tempfile
+import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -87,6 +93,253 @@ def prepare_desktop_image(source, directory=None):
     except Exception:
         path.unlink(missing_ok=True)
         raise
+
+
+
+GALLERY_IMAGE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif",
+                                      ".tif", ".tiff"})
+
+
+def desktop_gallery_entries(directory):
+    """Return folders first, then supported image files (case insensitive)."""
+    directory = Path(directory).expanduser().resolve()
+    entries = []
+    for item in directory.iterdir():
+        if item.name.startswith("."):
+            continue
+        try:
+            if item.is_dir():
+                entries.append((item, True))
+            elif item.is_file() and item.suffix.lower() in GALLERY_IMAGE_EXTENSIONS:
+                entries.append((item, False))
+        except OSError:
+            continue
+    entries.sort(key=lambda entry: (not entry[1], entry[0].name.casefold(), entry[0].name))
+    return entries
+
+
+def prepare_gallery_thumbnail(source, size=(256, 192)):
+    """Return a small private in-memory JPEG; never modify or copy the original."""
+    from PIL import Image, ImageOps
+    source = Path(source)
+    if (not source.is_file() or source.suffix.lower() not in GALLERY_IMAGE_EXTENSIONS
+            or source.stat().st_size > MAX_INPUT_BYTES):
+        raise ValueError("Unsupported picture.")
+    with Image.open(source) as original:
+        _check_dimensions(*original.size)
+        if original.format == "JPEG":
+            original.draft("RGB", size)
+        if getattr(original, "is_animated", False):
+            original.seek(0)
+        image = ImageOps.exif_transpose(original)
+        image.thumbnail(size, Image.Resampling.LANCZOS)
+        rgba = image.convert("RGBA")
+        rgb = Image.new("RGB", rgba.size, "white")
+        rgb.paste(rgba, mask=rgba.getchannel("A"))
+        output = io.BytesIO()
+        rgb.save(output, format="JPEG", quality=80)
+        return output.getvalue()
+
+
+def linux_camera_devices():
+    """List local V4L2 device nodes without opening or recording a camera."""
+    devices = [p for p in Path("/dev").glob("video*")
+               if re.fullmatch(r"video\d+", p.name) and p.is_char_device()]
+    return sorted(devices, key=lambda p: int(p.name[5:]))
+
+
+def capture_linux_camera_photo(device, cancelled, *, directory=None, timeout=12):
+    """Capture one still on explicit request. No audio, networking or originals.
+
+    FFmpeg's V4L2 capture is independent of the Kivy webcam provider. Keep
+    the frame private, normalize it through the existing desktop image path,
+    and always stop capture and remove the raw temporary frame.
+    """
+    device = Path(device)
+    if device not in linux_camera_devices():
+        raise ValueError("The selected webcam is no longer connected.")
+    if not os.access(device, os.R_OK | os.W_OK):
+        raise PermissionError("Webcam access denied. Check Zorin camera permissions.")
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("Install FFmpeg on Zorin to use the still camera.")
+    if cancelled.is_set():
+        return None
+    raw = _new_file(directory)
+    process = None
+    photo = None
+    try:
+        # Use the camera's supported default format/resolution, rather than
+        # forcing 1280x720 on a webcam that cannot supply that mode.
+        process = subprocess.Popen(
+            [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+             "-f", "video4linux2", "-i", str(device), "-frames:v", "1",
+             "-an", "-c:v", "mjpeg", "-q:v", "3", "-y", str(raw)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        deadline = time.monotonic() + timeout
+        while process.poll() is None:
+            if cancelled.wait(0.1):
+                return None
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Webcam did not return a picture. Check whether it is busy.")
+        if cancelled.is_set():
+            return None
+        if process.returncode != 0 or raw.stat().st_size == 0:
+            raise RuntimeError("Webcam could not capture a frame. Try another device or close other camera apps.")
+        photo = prepare_desktop_image(raw, directory=directory)
+        if cancelled.is_set():
+            photo.remove()
+            return None
+        return photo
+    finally:
+        try:
+            if process is not None and process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=2)
+        finally:
+            raw.unlink(missing_ok=True)
+
+
+
+class _JpegFrameBuffer:
+    """Split a bounded FFmpeg image2pipe stream into complete JPEG frames."""
+    def __init__(self):
+        self.buffer = bytearray()
+
+    def feed(self, chunk):
+        self.buffer.extend(chunk)
+        frames = []
+        while self.buffer:
+            start = self.buffer.find(b"\xff\xd8")
+            if start < 0:
+                self.buffer[:] = self.buffer[-1:] if self.buffer[-1:] == b"\xff" else b""
+                break
+            if start:
+                del self.buffer[:start]
+            end = self.buffer.find(b"\xff\xd9", 2)
+            if end < 0:
+                if len(self.buffer) > MAX_JPEG_BYTES:
+                    self.buffer.clear()
+                    raise RuntimeError("Webcam produced an oversized preview frame.")
+                break
+            end += 2
+            if end > MAX_JPEG_BYTES:
+                raise RuntimeError("Webcam produced an oversized preview frame.")
+            frames.append(bytes(self.buffer[:end]))
+            del self.buffer[:end]
+        return frames
+
+
+class LinuxCameraPreview:
+    """Local live preview. One latest JPEG in RAM, no audio or recording."""
+    def __init__(self, device, cancelled, timeout=12):
+        self.device = Path(device)
+        self.cancelled = cancelled
+        self.timeout = timeout
+        self._stop = threading.Event()
+        self.finished = threading.Event()
+        self._lock = threading.Lock()
+        self._sequence = 0
+        self._latest = None
+        self.error = None
+
+    def stop(self):
+        self._stop.set()
+
+    def _stopping(self):
+        return self._stop.is_set() or self.cancelled.is_set()
+
+    def latest_frame(self):
+        with self._lock:
+            return self._sequence, self._latest
+
+    def _command(self, ffmpeg):
+        return [
+            ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-f", "video4linux2", "-i", str(self.device),
+            "-an", "-sn", "-dn",
+            "-vf", "fps=10,scale=1280:960:force_original_aspect_ratio=decrease:force_divisible_by=2",
+            "-c:v", "mjpeg", "-q:v", "3", "-threads", "1",
+            "-f", "image2pipe", "pipe:1",
+        ]
+
+    def run(self):
+        import select
+        process = None
+        try:
+            if self._stopping():
+                return
+            if self.device not in linux_camera_devices():
+                raise RuntimeError("The selected webcam is no longer connected.")
+            if not os.access(self.device, os.R_OK | os.W_OK):
+                raise PermissionError("Webcam access denied. Check camera permissions.")
+            ffmpeg = shutil.which("ffmpeg")
+            if not ffmpeg:
+                raise RuntimeError("FFmpeg is required. On Zorin: sudo apt install ffmpeg")
+            process = subprocess.Popen(
+                self._command(ffmpeg), stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            )
+            parser = _JpegFrameBuffer()
+            fd = process.stdout.fileno()
+            deadline = time.monotonic() + self.timeout
+            while not self._stopping():
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("No live webcam frames. Check that another app is not using the camera.")
+                if not select.select([fd], [], [], 0.1)[0]:
+                    continue
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    if not self._stopping():
+                        raise RuntimeError("Live camera preview ended. Try another webcam or the still camera.")
+                    break
+                for frame in parser.feed(chunk):
+                    with self._lock:
+                        self._sequence += 1
+                        self._latest = frame
+                    deadline = time.monotonic() + self.timeout
+        except (PermissionError, RuntimeError, TimeoutError) as exc:
+            if not self._stopping():
+                self.error = str(exc)
+        except Exception:
+            if not self._stopping():
+                self.error = "Unable to open the live webcam preview."
+        finally:
+            try:
+                if process is not None:
+                    if process.poll() is None:
+                        process.terminate()
+                        try:
+                            process.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                            process.wait(timeout=2)
+                    if process.stdout is not None:
+                        process.stdout.close()
+            finally:
+                with self._lock:
+                    self._latest = None
+                self.finished.set()
+
+
+def prepare_linux_camera_frame(frame, directory=None):
+    """Attach exactly the displayed preview frame using private JPEG storage."""
+    if not isinstance(frame, bytes) or not frame.startswith(b"\xff\xd8") or not frame.endswith(b"\xff\xd9"):
+        raise ValueError("No valid webcam picture is available.")
+    if len(frame) > MAX_JPEG_BYTES:
+        raise ValueError("Webcam picture is too large.")
+    raw = _new_file(directory)
+    try:
+        raw.write_bytes(frame)
+        return prepare_desktop_image(raw, directory=directory)
+    finally:
+        raw.unlink(missing_ok=True)
 
 
 def _android_cache(activity, folder):

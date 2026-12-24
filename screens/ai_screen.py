@@ -37,7 +37,10 @@ from services.ai_router import AIRouter
 from services.ai_session_memory import get_ai_session_memory
 from services.realtime_voice_service import RealtimeVoiceService
 from services.voice_service import VoiceService
-from services.photo_attachment import AndroidPhotoPicker, prepare_desktop_image
+from services.photo_attachment import (AndroidPhotoPicker, prepare_desktop_image,
+                                       linux_camera_devices, capture_linux_camera_photo,
+                                       LinuxCameraPreview, prepare_linux_camera_frame,
+                                       desktop_gallery_entries, prepare_gallery_thumbnail)
 from utils.system_header import create_system_header
 from utils.ui_scale import font, height, ai_layout
 
@@ -178,6 +181,8 @@ class AIScreen(Screen):
         self.realtime_voice_active = False
         self.realtime_voice_connecting = False
         self._voice_generation = 0
+        self._voice_stopping = False
+        self._voice_stop_popup = None
         self.realtime_answer_active = False
         self.realtime_answer_text = ""
         self.realtime_local_speech_active = False
@@ -187,6 +192,8 @@ class AIScreen(Screen):
         self._photo_sending = False
         self._photo_disposed = False
         self._photo_picker = None
+        self._linux_camera_device = None
+        self._linux_camera_cancel = None
 
         # Temporary Music Recognition recording popup.
         # This is UI-only state; the 7-second audio capture remains owned by
@@ -470,6 +477,14 @@ class AIScreen(Screen):
             size_hint=(1, input_hint),
         )
 
+        # The desktop attachment preview takes space from proportional rows.
+        # Reserve a readable text line even with a photo and system log visible.
+        input_padding_y = height(8) if platform == "linux" else height(12)
+        if platform == "linux":
+            message_input_row.size_hint_y = None
+            message_input_row.height = max(
+                height(56), math.ceil(ai_ui["input_font"] * 1.5 + 2 * input_padding_y)
+            )
         self.message_input = TextInput(
             hint_text="Type a message or press Voice...",
             font_size=ai_ui["input_font"],
@@ -477,7 +492,7 @@ class AIScreen(Screen):
             size_hint_x=0.82,
             padding=(
                 height(12),
-                height(12),
+                input_padding_y,
             ),
         )
 
@@ -2757,6 +2772,7 @@ class AIScreen(Screen):
             self.message_input.focus = True
 
     def on_leave(self, *args):
+        self._cancel_linux_camera_capture()
         # Continuous voice intentionally keeps running while
         # Notes, Music, Calendar, and other screens are open.
         self.save_conversation_history()
@@ -2805,6 +2821,8 @@ class AIScreen(Screen):
         ):
             self.stop_realtime_voice()
 
+        if target_control:
+            self._cancel_linux_camera_capture()
         self.control_mode = target_control
         self.continuous_voice = False
 
@@ -3166,14 +3184,23 @@ class AIScreen(Screen):
     # Voice recognition
     # -------------------------------------------------------------
     def start_voice_input(self, instance=None):
+        if getattr(self, "_voice_stopping", False):
+            return
         # Stop is available during connection, recording, thinking and speech.
         if (self.realtime_voice_active or self.realtime_voice_connecting
                 or self.realtime_typed_request_active or self.continuous_voice
                 or self.voice_is_busy or self.speech_is_busy):
-            self.stop_realtime_voice()
+            # A physical button press gets a responsive modal wait screen.
+            # Programmatic callers keep their synchronous shutdown contract.
+            if instance is not None:
+                self._request_user_voice_stop()
+            else:
+                self.stop_realtime_voice()
             return
         if self.control_mode:
             self.start_control_voice_input(instance)
+        elif getattr(self, "_pending_photo", None) is not None and platform == "linux":
+            self.send_attached_photo(by_voice=True)
         else:
             self.start_realtime_voice()
 
@@ -3187,6 +3214,8 @@ class AIScreen(Screen):
     def _get_realtime_service(self):
         # Construct on Kivy's main thread so a worker cannot attach a new
         # service after Stop has retired the old one.
+        if getattr(self, "_voice_stopping", False):
+            raise RuntimeError("Voice is still stopping.")
         if self.realtime_voice_service is None:
             generation = self._voice_generation
             def guarded(callback):
@@ -3212,6 +3241,8 @@ class AIScreen(Screen):
         return self.realtime_voice_service
 
     def start_realtime_voice(self):
+        if getattr(self, "_voice_stopping", False):
+            return
         if self.realtime_voice_active or self.realtime_voice_connecting:
             return
         self.realtime_voice_connecting = True
@@ -3252,8 +3283,8 @@ class AIScreen(Screen):
         self.set_controls_enabled(True)
         self.voice_btn.text = "Stop Voice"
 
-    def stop_realtime_voice(self):
-        """One full Stop Voice path for Realtime, Control Mode and legacy TTS."""
+    def _detach_voice_resources(self):
+        """Main-thread state retirement; old queued callbacks cannot revive it."""
         self._voice_generation += 1
         self._photo_sending = False
         service, self.realtime_voice_service = self.realtime_voice_service, None
@@ -3280,7 +3311,12 @@ class AIScreen(Screen):
             except queue.Empty:
                 pass
             speech_queue.put_nowait(None)
+        return service, local
 
+    @staticmethod
+    def _shutdown_voice_resources(resources):
+        """Close audio and network resources without touching Kivy widgets."""
+        service, local = resources
         errors = []
         if local is not None:
             try:
@@ -3293,18 +3329,80 @@ class AIScreen(Screen):
                     errors.append("Realtime connection is still closing")
             except Exception as error:
                 errors.append(f"Realtime stop error: {error}")
+        return errors
 
+    def _finish_voice_shutdown(self, errors):
         self._hide_music_recording_popup()
         self._hide_web_search_popup()
         self.voice_btn.text = "Voice"
         self.voice_status.text = "; ".join(errors) if errors else "Voice stopped"
         self.set_controls_enabled(True)
 
+    def stop_realtime_voice(self):
+        """Synchronous shutdown for existing internal callers."""
+        if getattr(self, "_voice_stopping", False):
+            return
+        resources = self._detach_voice_resources()
+        self._finish_voice_shutdown(self._shutdown_voice_resources(resources))
+
+    def _request_user_voice_stop(self):
+        """Keep the UI responsive and reject repeat taps during Stop Voice."""
+        if getattr(self, "_voice_stopping", False):
+            return
+        self._voice_stopping = True
+        resources = self._detach_voice_resources()
+        self._hide_music_recording_popup()
+        self._hide_web_search_popup()
+        self.voice_btn.text = "Stopping..."
+        self.voice_status.text = "Stopping voice — please wait."
+        self.set_controls_enabled(False)
+        popup = None
+        try:
+            label = Label(text="Stopping voice — please wait…", font_size=font(18),
+                          halign="center", valign="middle")
+            label.bind(size=lambda widget, size: setattr(widget, "text_size", size))
+            popup = Popup(title="Please wait", content=label, size_hint=(0.8, None),
+                          height=height(140), auto_dismiss=False)
+            popup.bind(on_dismiss=lambda *_: bool(self._voice_stopping))
+            popup.open()
+        except Exception:
+            # The disabled button and shutdown gate still protect against
+            # repeat taps if the platform cannot display a popup.
+            popup = None
+        self._voice_stop_popup = popup
+
+        def finish(errors):
+            self._voice_stopping = False
+            wait_popup, self._voice_stop_popup = self._voice_stop_popup, None
+            if wait_popup is not None:
+                wait_popup.dismiss()
+            self._finish_voice_shutdown(errors)
+
+        def worker():
+            errors = self._shutdown_voice_resources(resources)
+            # Keep a brief protected interval for a rapid double tap; all
+            # potentially slow audio/socket operations have already finished.
+            Clock.schedule_once(lambda dt: finish(errors), 0.25)
+
+        try:
+            threading.Thread(target=worker, name="M12StopVoice", daemon=True).start()
+        except RuntimeError:
+            finish(self._shutdown_voice_resources(resources))
+
     def _finish_realtime_error(
         self,
         error_message,
     ):
         message = str(error_message)
+
+        if "invalid_api_key" in message.lower() and platform == "linux":
+            # Authentication failed before the request could be accepted.
+            # Stop the session without deleting an unsent photo.
+            self.stop_realtime_voice()
+            notice = "OpenAI API key rejected. Save a valid key in Settings and retry."
+            self.voice_status.text = notice
+            self.show_voice_notice(notice, seconds=4)
+            return
 
         # A local skill may finish before OpenAI starts a response.
         # In that case cancelling the nonexistent response is normal and
@@ -4090,6 +4188,8 @@ class AIScreen(Screen):
         )
 
     def start_control_voice_input(self, instance=None):
+        if getattr(self, "_voice_stopping", False):
+            return
         if self.continuous_voice or self.voice_is_busy or self.speech_is_busy:
             self.stop_realtime_voice()
             return
@@ -4366,7 +4466,8 @@ class AIScreen(Screen):
     # -------------------------------------------------------------
     def _photo_input_blocked(self):
         return bool(
-            self.control_mode or getattr(self, "_photo_selecting", False)
+            self.control_mode or getattr(self, "_voice_stopping", False)
+            or getattr(self, "_photo_selecting", False)
             or getattr(self, "_photo_sending", False)
             or self.realtime_voice_connecting or self.realtime_typed_request_active
             or self.ai_is_busy or self.voice_is_busy or self.speech_is_busy
@@ -4419,61 +4520,259 @@ class AIScreen(Screen):
             self._finish_photo_selection(None, "Unable to open the selected photo source.")
 
     def _open_desktop_gallery(self):
-        from kivy.uix.filechooser import FileChooserListView
-        chooser = FileChooserListView(
-            path=str(Path.home() / "Pictures" if (Path.home() / "Pictures").is_dir()
-                     else Path.home()),
-            filters=["*.jpg", "*.jpeg", "*.png", "*.webp", "*.bmp", "*.gif",
-                     "*.JPG", "*.JPEG", "*.PNG", "*.WEBP"])
-        layout = BoxLayout(orientation="vertical")
-        layout.add_widget(chooser)
+        """Desktop thumbnail gallery; thumbnails stay local and are decoded off the UI thread."""
+        import io
+        from kivy.core.image import Image as CoreImage
+
+        PAGE_SIZE = 36
+        home = Path.home()
+        initial = home / "Pictures" if (home / "Pictures").is_dir() else home
+        layout = BoxLayout(orientation="vertical", padding=height(10), spacing=height(8))
+        nav = BoxLayout(size_hint_y=None, height=height(46), spacing=height(6))
+        up = Button(text="Up", size_hint_x=None, width=height(54), font_size=font(15))
+        home_button = Button(text="Home", size_hint_x=None, width=height(72), font_size=font(15))
+        path_input = TextInput(text=str(initial), multiline=False, font_size=font(15),
+                               padding=(height(6), height(6)))
+        go = Button(text="Go", size_hint_x=None, width=height(54), font_size=font(15))
+        for widget in (up, home_button, path_input, go):
+            nav.add_widget(widget)
+        layout.add_widget(nav)
+
+        scroll = ScrollView(do_scroll_x=False, bar_width=height(8))
+        grid = GridLayout(cols=4, size_hint_y=None, spacing=height(8),
+                          row_force_default=True, row_default_height=height(138))
+        grid.bind(minimum_height=grid.setter("height"))
+        grid.bind(width=lambda widget, width: setattr(
+            widget, "cols", max(2, min(7, int(width / max(1, height(152)))))))
+        scroll.add_widget(grid)
+        layout.add_widget(scroll)
+
+        page_row = BoxLayout(size_hint_y=None, height=height(36), spacing=height(6))
+        prev = Button(text="Previous", size_hint_x=0.24, font_size=font(14))
+        counter = Label(text="", font_size=font(14))
+        next_page = Button(text="Next", size_hint_x=0.24, font_size=font(14))
+        for widget in (prev, counter, next_page):
+            page_row.add_widget(widget)
+        layout.add_widget(page_row)
+        status = Label(text="Choose a picture", size_hint_y=None, height=height(30),
+                       font_size=font(15), shorten=True, shorten_from="right")
+        status.bind(size=lambda widget, size: setattr(widget, "text_size", size))
+        layout.add_widget(status)
         actions = BoxLayout(size_hint_y=None, height=height(52), spacing=height(6))
-        attach = Button(text="Attach")
-        cancel = Button(text="Cancel")
+        attach = Button(text="Attach", disabled=True, font_size=font(17),
+                        background_normal="", background_color=(0.1, 0.4, 0.3, 1))
+        cancel = Button(text="Cancel", font_size=font(17))
         actions.add_widget(attach)
         actions.add_widget(cancel)
         layout.add_widget(actions)
-        popup = Popup(title="Choose a picture", content=layout, size_hint=(0.9, 0.88))
-        selected = [False]
+        popup = Popup(title="Gallery", content=layout, size_hint=(0.92, 0.90), auto_dismiss=False)
+
+        closed = threading.Event()
+        jobs = queue.Queue(maxsize=1)
+        state = {"directory": initial, "entries": [], "page": 0, "selected": None,
+                 "button": None, "token": None, "attaching": False}
+
+        def display_thumbnail(token, widget, jpeg):
+            if closed.is_set() or state["token"] is not token or token.is_set():
+                return
+            if jpeg:
+                try:
+                    widget.texture = CoreImage(io.BytesIO(jpeg), ext="jpg", nocache=True).texture
+                except Exception:
+                    pass
+
+        def thumbnail_worker():
+            while not closed.is_set():
+                try:
+                    token, tasks = jobs.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+                for source, widget in tasks:
+                    if closed.is_set() or token.is_set():
+                        break
+                    try:
+                        jpeg = prepare_gallery_thumbnail(source)
+                    except Exception:
+                        jpeg = None
+                    if closed.is_set() or token.is_set():
+                        break
+                    Clock.schedule_once(lambda dt, t=token, w=widget, data=jpeg:
+                                        display_thumbnail(t, w, data), 0)
+
+        def select_image(source, button):
+            old = state["button"]
+            if old is not None:
+                old.background_color = (0.20, 0.23, 0.30, 1)
+            button.background_color = (0.15, 0.46, 0.38, 1)
+            state["selected"], state["button"] = source, button
+            status.text = source.name
+            attach.disabled = False
+
+        def show_page(page):
+            if closed.is_set():
+                return
+            if state["token"] is not None:
+                state["token"].set()
+            token = threading.Event()
+            state["token"] = token
+            state["selected"] = state["button"] = None
+            attach.disabled = True
+            entries = state["entries"]
+            pages = max(1, (len(entries) + PAGE_SIZE - 1) // PAGE_SIZE)
+            state["page"] = max(0, min(page, pages - 1))
+            prev.disabled = state["page"] <= 0
+            next_page.disabled = state["page"] >= pages - 1
+            counter.text = f"{state['page'] + 1} / {pages}" if entries else "0 / 0"
+            status.text = "Choose a picture" if entries else "No supported pictures or folders here"
+            grid.clear_widgets()
+            scroll.scroll_y = 1
+            tasks = []
+            start = state["page"] * PAGE_SIZE
+            for source, is_folder in entries[start:start+PAGE_SIZE]:
+                button = Button(text="", background_normal="", background_color=(0.20, 0.23, 0.30, 1))
+                if is_folder:
+                    button.text = "Folder\n" + source.name
+                    button.font_size = font(15)
+                    button.halign = "center"
+                    button.valign = "middle"
+                    button.shorten = True
+                    button.bind(size=lambda widget, size: setattr(widget, "text_size", size))
+                    button.bind(on_release=lambda _, path=source: navigate(path))
+                else:
+                    panel = BoxLayout(orientation="vertical", padding=height(5), spacing=height(4))
+                    thumb = Image(fit_mode="contain", nocache=True)
+                    name = Label(text=source.name, size_hint_y=None, height=height(24),
+                                 font_size=font(13), shorten=True, shorten_from="right",
+                                 halign="center", valign="middle")
+                    name.bind(size=lambda widget, size: setattr(widget, "text_size", size))
+                    panel.add_widget(thumb)
+                    panel.add_widget(name)
+                    panel.pos, panel.size = button.pos, button.size
+                    button.bind(pos=lambda widget, pos, panel=panel: setattr(panel, "pos", pos),
+                                size=lambda widget, size, panel=panel: setattr(panel, "size", size))
+                    button.add_widget(panel)
+                    button.bind(on_release=lambda widget, path=source: select_image(path, widget))
+                    tasks.append((source, thumb))
+                grid.add_widget(button)
+            # Only one worker per gallery; abandon queued stale pages.
+            try:
+                jobs.get_nowait()
+            except queue.Empty:
+                pass
+            jobs.put_nowait((token, tasks))
+
+        def navigate(directory):
+            try:
+                directory = Path(directory).expanduser().resolve()
+                entries = desktop_gallery_entries(directory)
+            except (OSError, ValueError, RuntimeError):
+                status.text = "Cannot open this folder."
+                return
+            state["directory"] = directory
+            state["entries"] = entries
+            path_input.text = str(directory)
+            up.disabled = directory.parent == directory
+            show_page(0)
 
         def select(*args):
-            if not chooser.selection or not Path(chooser.selection[0]).is_file():
+            source = state["selected"]
+            if source is None or not source.is_file():
+                status.text = "Choose an available picture."
                 return
-            selected[0] = True
+            state["attaching"] = True
             popup.dismiss()
-            self._prepare_desktop_photo(chooser.selection[0])
+            self._prepare_desktop_photo(source)
+
+        def close(*args):
+            closed.set()
+            if state["token"] is not None:
+                state["token"].set()
+            grid.clear_widgets()
+            if not state["attaching"]:
+                self._finish_photo_selection(None, None)
+
+        up.bind(on_release=lambda *_: navigate(state["directory"].parent))
+        home_button.bind(on_release=lambda *_: navigate(home))
+        go.bind(on_release=lambda *_: navigate(path_input.text))
+        path_input.bind(on_text_validate=lambda *_: navigate(path_input.text))
+        prev.bind(on_release=lambda *_: show_page(state["page"] - 1))
+        next_page.bind(on_release=lambda *_: show_page(state["page"] + 1))
         attach.bind(on_release=select)
         cancel.bind(on_release=lambda *_: popup.dismiss())
-        popup.bind(on_dismiss=lambda *_:
-                   None if selected[0] else self._finish_photo_selection(None, None))
-        popup.open()
+        popup.bind(on_dismiss=close)
+        try:
+            popup.open()
+            threading.Thread(target=thumbnail_worker, name="M12GalleryThumbs", daemon=True).start()
+            navigate(initial)
+        except Exception:
+            closed.set()
+            popup.dismiss()
+            raise
 
-    def _open_desktop_camera(self):
-        # Kivy uses its installed webcam provider. No webcam is opened until
-        # the user presses Camera, and dismissal always stops it.
-        import tempfile
-        import os
-        from kivy.uix.camera import Camera
-        layout = BoxLayout(orientation="vertical")
-        camera = Camera(resolution=(1280, 720), play=True)
-        layout.add_widget(camera)
-        actions = BoxLayout(size_hint_y=None, height=height(52), spacing=height(6))
-        capture = Button(text="Take photo")
-        cancel = Button(text="Cancel")
+    def _desktop_camera_dialog(self, preview, extra=None):
+        """Shared, uncluttered desktop camera layout."""
+        layout = BoxLayout(orientation="vertical", padding=height(12), spacing=height(8))
+        layout.add_widget(preview)
+        status = Label(text="Opening camera...", size_hint_y=None, height=height(32),
+                       font_size=font(16), halign="center", valign="middle")
+        status.bind(size=lambda widget, size: setattr(widget, "text_size", size))
+        layout.add_widget(status)
+        if extra is not None:
+            layout.add_widget(extra)
+        actions = BoxLayout(size_hint_y=None, height=height(54), spacing=height(8))
+        capture = Button(text="Take photo", disabled=True, font_size=font(18),
+                         background_normal="", background_color=(0.1, 0.4, 0.3, 1))
+        cancel = Button(text="Cancel", font_size=font(18))
         actions.add_widget(capture)
         actions.add_widget(cancel)
         layout.add_widget(actions)
-        popup = Popup(title="Camera", content=layout, size_hint=(0.88, 0.88))
+        popup = Popup(title="Camera", content=layout, size_hint=(0.86, 0.88),
+                      auto_dismiss=False)
+        return popup, status, actions, capture, cancel
+
+    def _open_desktop_camera(self):
+        if platform == "linux":
+            self._open_linux_live_camera()
+            return
+        # macOS/Windows retain Kivy's native installed camera provider.
+        # Android never enters this method; it uses the Android photo picker.
+        import tempfile
+        import os
+        import time
+        from kivy.uix.camera import Camera
+        try:
+            camera = Camera(index=0, resolution=(1280, 720), play=True)
+        except Exception:
+            self._finish_photo_selection(None, "Unable to open camera. Check system camera permissions.")
+            return
+        try:
+            popup, status, _, capture, cancel = self._desktop_camera_dialog(camera)
+        except Exception:
+            camera.play = False
+            raise
         selected = [False]
+        deadline = time.monotonic() + 12
+        tick = [None]
+
+        def refresh(dt):
+            if camera.texture is not None:
+                capture.disabled = False
+                status.text = "Live camera preview"
+            elif time.monotonic() >= deadline:
+                camera.play = False
+                status.text = "Camera unavailable. Check permissions or close other camera apps."
+                return False
+            return True
 
         def close(*args):
+            if tick[0] is not None:
+                tick[0].cancel()
             camera.play = False
             if not selected[0]:
                 self._finish_photo_selection(None, None)
 
         def take(*args):
-            if camera.texture is None:
-                self.show_voice_notice("Camera is not ready. Check the webcam.")
+            if capture.disabled or camera.texture is None:
                 return
             fd, path = tempfile.mkstemp(prefix="m12_capture_", suffix=".png")
             os.close(fd)
@@ -4487,6 +4786,351 @@ class AIScreen(Screen):
             selected[0] = True
             popup.dismiss()
             self._prepare_desktop_photo(path, remove_source=True)
+
+        popup.bind(on_dismiss=close)
+        capture.bind(on_release=take)
+        cancel.bind(on_release=lambda *_: popup.dismiss())
+        try:
+            popup.open()
+            tick[0] = Clock.schedule_interval(refresh, 0.1)
+        except Exception:
+            camera.play = False
+            popup.dismiss()
+            raise
+
+    def _open_linux_live_camera(self):
+        """Automatically open the default webcam and capture the displayed frame."""
+        import io
+        import os
+        import shutil
+        from kivy.core.image import Image as CoreImage
+        from kivy.uix.spinner import Spinner
+
+        devices = linux_camera_devices()
+        choices = [str(device) for device in devices if os.access(device, os.R_OK | os.W_OK)]
+        if not devices:
+            self._finish_photo_selection(None, "No webcam detected. Connect a webcam and retry.")
+            return
+        if not choices:
+            self._finish_photo_selection(None, "Webcam access denied. Check camera permissions.")
+            return
+        if not shutil.which("ffmpeg"):
+            self._finish_photo_selection(None, "FFmpeg is required. On Zorin: sudo apt install ffmpeg")
+            return
+        preferred = getattr(self, "_linux_camera_device", None)
+        device = preferred if preferred in choices else choices[0]
+        preview = Image(fit_mode="contain", nocache=True)
+        chooser = Spinner(text=device, values=choices, size_hint_y=None, height=0,
+                          opacity=0, disabled=True)
+        popup, status, actions, capture, cancel = self._desktop_camera_dialog(preview, chooser)
+        still = Button(text="Still photo", size_hint_x=None, width=0, opacity=0,
+                       disabled=True, font_size=font(18))
+        actions.add_widget(still)
+        cancelled = threading.Event()
+        self._linux_camera_cancel = cancelled
+        state = {"stream": None, "device": device, "seq": -1, "frame": None,
+                 "selected": None, "fallback": False, "failed": False,
+                 "closed": False, "display_error": None, "tick": None}
+
+        def start(selected_device):
+            state.update(device=selected_device, seq=-1, frame=None, failed=False,
+                         display_error=None)
+            capture.text = "Take photo"
+            capture.disabled = True
+            chooser.disabled = True
+            chooser.opacity = 0
+            chooser.height = 0
+            still.disabled = True
+            still.opacity = 0
+            still.size_hint_x = None
+            still.width = 0
+            preview.texture = None
+            status.text = "Opening camera..."
+            self.voice_status.text = "Opening camera preview..."
+            stream = LinuxCameraPreview(selected_device, cancelled)
+            state["stream"] = stream
+            try:
+                threading.Thread(target=stream.run, name="M12LiveCamera", daemon=True).start()
+            except RuntimeError:
+                stream.error = "Unable to start live camera."
+                stream.finished.set()
+
+        def refresh(dt):
+            if state["closed"]:
+                return False
+            if cancelled.is_set():
+                popup.dismiss()
+                return False
+            stream = state["stream"]
+            if stream is None:
+                return True
+            if stream.finished.is_set():
+                if not state["failed"]:
+                    state["failed"] = True
+                    state["frame"] = None
+                    preview.texture = None
+                    error = state["display_error"] or stream.error or "Camera preview stopped."
+                    status.text = error
+                    self.voice_status.text = error
+                    capture.text = "Retry"
+                    capture.disabled = False
+                    if len(choices) > 1:
+                        chooser.text = next((c for c in choices if c != state["device"]), state["device"])
+                        chooser.disabled = False
+                        chooser.height = height(44)
+                        chooser.opacity = 1
+                    still.disabled = False
+                    still.opacity = 1
+                    still.size_hint_x = 1
+                return True
+            sequence, frame = stream.latest_frame()
+            if frame and sequence != state["seq"]:
+                try:
+                    # CoreImage is created only on Kivy's main thread. Retain
+                    # exactly the frame shown, not a potentially newer one.
+                    preview.texture = CoreImage(io.BytesIO(frame), ext="jpg", nocache=True).texture
+                    if preview.texture is None:
+                        raise ValueError("No image texture")
+                except Exception:
+                    state["display_error"] = "Unable to display live camera frames."
+                    stream.stop()
+                    return True
+                state["seq"], state["frame"] = sequence, frame
+                capture.disabled = False
+                status.text = "Live camera preview"
+                self._linux_camera_device = state["device"]
+            return True
+
+        def take(*args):
+            if state["closed"] or cancelled.is_set():
+                return
+            if state["failed"]:
+                start(chooser.text if len(choices) > 1 else state["device"])
+                return
+            if capture.disabled or state["frame"] is None:
+                return
+            state["selected"] = state["frame"]
+            popup.dismiss()
+
+        def still_photo(*args):
+            if not state["failed"] or state["closed"] or cancelled.is_set():
+                return
+            state["fallback"] = True
+            popup.dismiss()
+
+        def close(*args):
+            if state["closed"]:
+                return
+            state["closed"] = True
+            if state["tick"] is not None:
+                state["tick"].cancel()
+            stream = state["stream"]
+            frame = state["selected"]
+            fallback = state["fallback"]
+            if frame is None and not fallback:
+                cancelled.set()
+            state["frame"] = None
+            state["selected"] = None
+            preview.texture = None
+            if stream is not None:
+                stream.stop()
+            self.voice_status.text = "Preparing photo..." if frame else "Closing camera..."
+
+            def finish(photo, error):
+                if self._linux_camera_cancel is not cancelled:
+                    if photo is not None:
+                        photo.remove()
+                    return
+                self._linux_camera_cancel = None
+                if cancelled.is_set() or self._photo_disposed or self.control_mode:
+                    if photo is not None:
+                        photo.remove()
+                    self._finish_linux_camera_cancel()
+                elif fallback and not error:
+                    self._open_linux_still_camera()
+                else:
+                    self._finish_photo_selection(photo, error)
+
+            def worker():
+                photo, error = None, None
+                if stream is not None and not stream.finished.wait(6):
+                    error = "Camera is still closing. Try again."
+                elif frame is not None and not cancelled.is_set():
+                    try:
+                        photo = prepare_linux_camera_frame(frame)
+                    except Exception:
+                        error = "Could not prepare the captured picture."
+                if photo is not None and cancelled.is_set():
+                    photo.remove()
+                    photo = None
+                Clock.schedule_once(lambda dt: finish(photo, error), 0)
+
+            try:
+                threading.Thread(target=worker, name="M12CameraClose", daemon=True).start()
+            except RuntimeError:
+                finish(None, "Unable to prepare the captured picture.")
+
+        popup.bind(on_dismiss=close)
+        capture.bind(on_release=take)
+        cancel.bind(on_release=lambda *_: popup.dismiss())
+        still.bind(on_release=still_photo)
+        try:
+            popup.open()
+            start(device)
+            state["tick"] = Clock.schedule_interval(refresh, 0.1)
+        except Exception:
+            cancelled.set()
+            popup.dismiss()
+            raise
+
+    def _cancel_linux_camera_capture(self):
+        cancelled = getattr(self, "_linux_camera_cancel", None)
+        if cancelled is not None:
+            cancelled.set()
+
+    def _run_linux_camera_capture(self, device, cancelled, done):
+        """Capture off the UI thread, then deliver only the private still."""
+        def worker():
+            photo, error = None, None
+            try:
+                photo = capture_linux_camera_photo(device, cancelled)
+            except (PermissionError, RuntimeError, TimeoutError) as exc:
+                error = str(exc)
+            except Exception:
+                error = "Could not capture a webcam picture. Check the device and try again."
+            if photo is not None and cancelled.is_set():
+                photo.remove()
+                photo = None
+            Clock.schedule_once(lambda dt: done(photo, error), 0)
+        try:
+            threading.Thread(target=worker, name="M12LinuxCamera", daemon=True).start()
+        except RuntimeError:
+            done(None, "Unable to start the webcam capture.")
+
+    def _finish_linux_camera_cancel(self):
+        if not self._photo_disposed:
+            self.voice_status.text = (
+                "Control Mode" if self.control_mode else
+                ("Photo attached. Press Send or Ask by Voice."
+                 if self._pending_photo is not None else "AI Mode")
+            )
+        self._finish_photo_selection(None, None)
+
+    def _open_linux_still_camera(self):
+        """One click captures the default webcam; ask only on failure."""
+        import os
+        import shutil
+
+        devices = linux_camera_devices()
+        if not devices:
+            self._finish_photo_selection(None, "No webcam detected. Connect a webcam and retry.")
+            return
+        choices = [str(device) for device in devices if os.access(device, os.R_OK | os.W_OK)]
+        if not choices:
+            self._finish_photo_selection(None, "Webcam access denied. Check camera permissions.")
+            return
+        if not shutil.which("ffmpeg"):
+            self._finish_photo_selection(None, "FFmpeg is required. On Zorin: sudo apt install ffmpeg")
+            return
+
+        # Prefer the last successful device for subsequent captures in this
+        # session. With no preference, use the first available V4L2 device.
+        preferred = getattr(self, "_linux_camera_device", None)
+        device = preferred if preferred in choices else choices[0]
+        cancelled = threading.Event()
+        self._linux_camera_cancel = cancelled
+        self.camera_btn.text = "Taking photo..."
+        self.voice_status.text = "Taking photo..."
+
+        def done(photo, error):
+            if self._linux_camera_cancel is not cancelled:
+                if photo is not None:
+                    photo.remove()
+                return
+            self._linux_camera_cancel = None
+            self.camera_btn.text = "Camera"
+            if cancelled.is_set() or self._photo_disposed or self.control_mode:
+                if photo is not None:
+                    photo.remove()
+                self._finish_linux_camera_cancel()
+                return
+            if photo is not None:
+                self._linux_camera_device = device
+                self._finish_photo_selection(photo, None)
+                return
+            error = error or "Webcam could not capture a picture."
+            if len(choices) > 1:
+                self.voice_status.text = error
+                try:
+                    self._open_linux_camera_choices(choices, device, error)
+                except Exception:
+                    self._cancel_linux_camera_capture()
+                    self._linux_camera_cancel = None
+                    self._finish_photo_selection(None, error)
+            else:
+                self._finish_photo_selection(None, error)
+
+        self._run_linux_camera_capture(device, cancelled, done)
+
+    def _open_linux_camera_choices(self, choices, failed_device, error):
+        """Fallback only: another webcam or an explicit retry."""
+        from kivy.uix.spinner import Spinner
+
+        layout = BoxLayout(orientation="vertical", padding=height(10), spacing=height(8))
+        label = Label(text="Automatic camera capture failed. Choose a webcam and retry.\n" + error)
+        label.bind(size=lambda widget, size: setattr(widget, "text_size", size))
+        layout.add_widget(label)
+        alternative = next((choice for choice in choices if choice != failed_device), failed_device)
+        chooser = Spinner(text=alternative, values=choices, size_hint_y=None, height=height(52))
+        layout.add_widget(chooser)
+        actions = BoxLayout(size_hint_y=None, height=height(52), spacing=height(6))
+        capture = Button(text="Take photo")
+        cancel = Button(text="Cancel")
+        actions.add_widget(capture)
+        actions.add_widget(cancel)
+        layout.add_widget(actions)
+        popup = Popup(title="Webcam", content=layout, size_hint=(0.85, 0.45), auto_dismiss=False)
+
+        cancelled = threading.Event()
+        self._linux_camera_cancel = cancelled
+        state = {"started": False, "finished": False}
+
+        def close(*args):
+            if state["finished"]:
+                return
+            cancelled.set()
+            if not state["started"]:
+                state["finished"] = True
+                if self._linux_camera_cancel is cancelled:
+                    self._linux_camera_cancel = None
+                    self._finish_linux_camera_cancel()
+
+        def done(photo, error):
+            state["finished"] = True
+            if self._linux_camera_cancel is not cancelled:
+                if photo is not None:
+                    photo.remove()
+                popup.dismiss()
+                return
+            self._linux_camera_cancel = None
+            popup.dismiss()
+            if cancelled.is_set() or self._photo_disposed or self.control_mode:
+                if photo is not None:
+                    photo.remove()
+                self._finish_linux_camera_cancel()
+                return
+            if photo is not None:
+                self._linux_camera_device = chooser.text
+            self._finish_photo_selection(photo, error)
+
+        def take(*args):
+            if state["started"] or state["finished"] or cancelled.is_set():
+                return
+            state["started"] = True
+            capture.disabled = True
+            chooser.disabled = True
+            label.text = "Capturing a picture..."
+            self._run_linux_camera_capture(chooser.text, cancelled, done)
 
         popup.bind(on_dismiss=close)
         capture.bind(on_release=take)
@@ -4534,6 +5178,7 @@ class AIScreen(Screen):
 
     def dispose_pending_photo(self):
         self._photo_disposed = True
+        self._cancel_linux_camera_capture()
         self.remove_pending_photo()
 
     def send_attached_photo(self, question="", by_voice=False):
@@ -4609,6 +5254,8 @@ class AIScreen(Screen):
         self,
         instance=None,
     ):
+        if getattr(self, "_voice_stopping", False):
+            return
         user_message = (
             self.message_input.text.strip()
         )
@@ -5319,19 +5966,20 @@ class AIScreen(Screen):
         self,
         enabled,
     ):
-        disabled = not enabled
+        stopping = getattr(self, "_voice_stopping", False)
+        disabled = not enabled or stopping
 
-        self.voice_btn.disabled = disabled and not (
+        self.voice_btn.disabled = stopping or (disabled and not (
             self.realtime_voice_active or self.realtime_voice_connecting
             or self.realtime_typed_request_active or self.continuous_voice
             or self.voice_is_busy or self.speech_is_busy
-        )
+        ))
         self.send_btn.disabled = disabled
         self.clear_btn.disabled = disabled
         self.copy_btn.disabled = disabled
         self.back_btn.disabled = disabled
-        self.mode_btn.disabled = False
-        self.language_btn.disabled = False
+        self.mode_btn.disabled = stopping
+        self.language_btn.disabled = stopping
         self._refresh_photo_controls()
 
     # -------------------------------------------------------------

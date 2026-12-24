@@ -29,10 +29,21 @@ SIGNER_SHA256 = "7bfa22f219b98f56311a2b87d2c473e66fb3917f9ab2ada104e65ca6408c7a4
 RUNTIME_DIRS = {"screens", "services", "utils", "widgets", "plugins"}
 CODE_EXTS = {".py", ".kv"}
 ASSET_EXTS = {".png", ".jpg", ".jpeg", ".atlas", ".wav", ".mp3", ".m4a"}
+# Approved M12 OS artwork: never allow an entire assets directory.
+ANDROID_ICON_EXACT = {
+    "assets/icons/m12os.png",
+    "assets/icons/m12os_android_foreground.png",
+    "assets/icons/m12os_android_background.png",
+}
+# These desktop packaging resources belong in Git, not in the Android APK.
+DESKTOP_ICON_EXACT = {
+    "assets/icons/m12os.ico",
+    "assets/icons/m12os.icns",
+}
 RUNTIME_EXACT = {"main.py", "config/version.py", "data/sounds/reminder.wav",
-                 "data/sounds/reminder2.wav"}
+                 "data/sounds/reminder2.wav"} | ANDROID_ICON_EXACT
 BUILD_EXACT = {"buildozer.spec", "requirements.txt", "tools/p4a_hooks.py"}
-RELEASE_EXACT = {"tools/release.py", "tools/README_release.txt"}
+RELEASE_EXACT = {"tools/release.py", "tools/README_release.txt"} | DESKTOP_ICON_EXACT
 BLOCKED_PARTS = {"__pycache__", "backups", "updates", "logs", "current_phone_snapshot",
                  "phone_data_before_restore", "restore_payload", "recovered_m12_data"}
 REL_VERSION = re.compile(r"\d+\.\d+\.\d+")
@@ -183,11 +194,15 @@ def choose_sources():
         and n not in RUNTIME_EXACT and n != "config/ai_settings.example.json"))
     require(not private_tracked,
             "Private or unreviewed paths still tracked by Git: " + ", ".join(private_tracked))
-    # New code is eligible, but unrelated documents/images/runtime data are not.
+    # New code and the exact approved icons are eligible; unrelated images,
+    # documents and runtime data are not.
     eligible = {p for p in tracked if release_file(p)}
     eligible |= {p for p in untracked if release_file(p)
                  and (PurePosixPath(p).suffix in {".py", ".kv", ".java", ".xml", ".kt", ".patch"}
-                      or p in RELEASE_EXACT)}
+                      or p in RELEASE_EXACT or p in ANDROID_ICON_EXACT)}
+    require(ANDROID_ICON_EXACT <= eligible,
+            "Missing or Git-ignored approved Android icons: " +
+            ", ".join(sorted(ANDROID_ICON_EXACT - eligible)))
     require(RUNTIME_EXACT <= eligible and BUILD_EXACT <= eligible,
             "Required tracked source or built-in files missing")
     files = {}
@@ -613,7 +628,7 @@ def main():
     attach_native_cache(stage, native_cache)
     update = attempt / ("M12_OS" + ver.replace(".", "_") + ".zip")
     shipped = make_update_zip(files, stage, update)
-    print(f"Code-only App Update ZIP: {len(shipped)} files", flush=True)
+    print(f"App Update ZIP (application code and approved assets): {len(shipped)} files", flush=True)
     run(["buildozer", "android", "debug"], cwd=stage, env=env)
     apk_candidates = list((stage / "bin").glob("*.apk"))
     require(len(apk_candidates) == 1, "Expected exactly one newly built APK")
@@ -657,7 +672,7 @@ def main():
             "Artifact changed before publication")
     run(["git", "push", "origin", "HEAD:refs/heads/" + branch])
     notes = (f"M12 OS {ver}\n\n" + ((args.notes + "\n\n") if args.notes else "") + "Automated regression tests passed. "
-             "Android APK signing identity and code-only App Update ZIP verified.\n"
+             "Android APK signing identity and application-only App Update ZIP verified.\n"
              "Use the ZIP in M12 OS App Update. Install the APK over the existing app "
              "if native Android components are needed. Preserve existing app data.")
     gh("release", "create", tag, *map(str, artifacts), "--draft",

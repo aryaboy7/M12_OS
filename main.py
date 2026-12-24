@@ -1,3 +1,7 @@
+# M12 APP ICON IDENTITY BEGIN
+from utils.m12_app_icon import configure_desktop_identity as _m12_configure_identity
+_m12_configure_identity()
+# M12 APP ICON IDENTITY END
 import sys
 import subprocess
 from pathlib import Path
@@ -158,6 +162,10 @@ log.info(f"{APP_NAME} {VERSION} started")
 
 class M12OS(App):
     def build(self):
+        # M12 APP ICON BUILD BEGIN
+        from utils.m12_app_icon import set_app_icon as _m12_set_app_icon
+        _m12_set_app_icon(self)
+        # M12 APP ICON BUILD END
         self.config_manager = ConfigManager()
 
         # ---------------------------------------------------------

@@ -14,7 +14,7 @@ source.include_exts = py,kv,json,png,jpg,jpeg,atlas,wav,mp3,m4a,txt,aar,xml
 # Keep local development/build folders out of the APK.
 source.exclude_dirs = .git,.github,.venv,.buildozer,bin,backups,updates,__pycache__,current_phone_snapshot,phone_data_before_restore,recovered_m12_data,restore_payload
 
-version = 0.5.15
+version = 0.5.16
 
 # M12 Android dependencies.
 # sounddevice and numpy are intentionally NOT included:
@@ -54,6 +54,9 @@ android.gradle_dependencies = com.google.code.gson:gson:2.10.1,androidx.core:cor
 # Allow Gradle to resolve local AAR files copied into libs/.
 android.add_gradle_repositories = flatDir { dirs 'libs' }
 
+icon.filename = %(source.dir)s/assets/icons/m12os.png
+icon.adaptive_foreground.filename = %(source.dir)s/assets/icons/m12os_android_foreground.png
+icon.adaptive_background.filename = %(source.dir)s/assets/icons/m12os_android_background.png
 [buildozer]
 
 log_level = 2
