@@ -1,5 +1,5 @@
 APP_NAME = "M12 OS"
-VERSION = "0.5.17"
+VERSION = "0.5.18"
 
 
 def version_text():

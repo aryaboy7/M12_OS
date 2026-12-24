@@ -91,12 +91,16 @@ if IS_LINUX:
     Config.set("graphics", "borderless", "0")
     Config.set("graphics", "fullscreen", "0")
 else:
-    # Preserve existing behavior on macOS and other desktop platforms.
+    # macOS uses a normal resizable desktop window. Preserve the existing
+    # fixed-size policy on other non-Linux platforms.
+    import sys as _m12_window_sys
     Config.set("graphics", "width", "900")
     Config.set("graphics", "height", "650")
     Config.set("graphics", "minimum_width", "900")
     Config.set("graphics", "minimum_height", "650")
-    Config.set("graphics", "resizable", "0")
+    Config.set("graphics", "resizable", "1" if _m12_window_sys.platform == "darwin" else "0")
+    if _m12_window_sys.platform == "darwin":
+        Config.set("graphics", "borderless", "0")
     Config.set("graphics", "fullscreen", "0")
 
 from kivy.app import App

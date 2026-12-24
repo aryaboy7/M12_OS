@@ -373,97 +373,25 @@ class AIScreen(Screen):
         )
         root.add_widget(conversation_title)
 
-        if platform == "android":
-            # Android Conversation:
-            #
-            # Do NOT use one giant markup Label. Long conversations can exceed
-            # Android/Kivy texture limits and render blank.
-            #
-            # Do NOT use TextInput here either, because TextInput cannot render
-            # per-URL markup (blue/underline/[ref]).
-            #
-            # Instead, use one ScrollView containing many small markup Labels.
-            # Each conversation block gets its own texture, preserving long-chat
-            # stability while restoring clickable blue underlined URLs.
-            self.chat_scroll = ScrollView(
-                size_hint=(1, chat_hint),
-                do_scroll_x=False,
-                do_scroll_y=True,
-                bar_width=height(8),
-                scroll_type=["content", "bars"],
-            )
-
-            self.chat_messages = GridLayout(
-                cols=1,
-                size_hint_y=None,
-                spacing=height(4),
-                padding=(
-                    height(6),
-                    height(6),
-                ),
-            )
-            self.chat_messages.bind(
-                minimum_height=self.chat_messages.setter(
-                    "height"
-                )
-            )
-
-            self._android_chat_labels = []
-
-            self.chat_scroll.bind(
-                on_touch_down=self.on_chat_touch_down
-            )
-
-            self.chat_scroll.add_widget(
-                self.chat_messages
-            )
-            root.add_widget(
-                self.chat_scroll
-            )
-
-            # Compatibility alias. Existing logic uses chat_scroll first for
-            # Android auto-scroll, while Copy Messages reads self.chat_text.
-            self.chat_view = self.chat_messages
-
-            self.render_chat_text()
-
-        else:
-            # Desktop/Linux/macOS: ScrollView + markup Label allows
-            # clickable URLs while preserving smooth scrolling.
-            self.chat_scroll = ScrollView(
-                size_hint=(1, chat_hint),
-                do_scroll_x=False,
-                do_scroll_y=True,
-                bar_width=height(8),
-                scroll_type=["content", "bars"],
-            )
-
-            self.chat_label = Label(
-                text=self.format_chat_links(self.chat_text),
-                markup=True,
-                font_size=ai_ui["chat_font"],
-                size_hint_y=None,
-                halign="left",
-                valign="top",
-                color=(0.95, 0.95, 0.95, 1),
-                padding=(height(12), height(12)),
-            )
-
-            self.chat_label.bind(
-                width=self._update_chat_label_width,
-                texture_size=self._update_chat_label_height,
-                on_ref_press=self.open_chat_url,
-            )
-
-            self.chat_scroll.bind(
-                on_touch_down=self.on_chat_touch_down
-            )
-
-            self.chat_scroll.add_widget(self.chat_label)
-            root.add_widget(self.chat_scroll)
-
-            # Compatibility alias for existing conversation logic.
-            self.chat_view = self.chat_label
+        # Small conversation blocks support clickable URLs and inline photos
+        # on every Kivy platform, and avoid oversized Android text textures.
+        self.chat_scroll = ScrollView(
+            size_hint=(1, chat_hint), do_scroll_x=False, do_scroll_y=True,
+            bar_width=height(8), scroll_type=["content", "bars"],
+        )
+        self.chat_messages = GridLayout(
+            cols=1, size_hint_y=None, spacing=height(4),
+            padding=(height(6), height(6)),
+        )
+        self.chat_messages.bind(minimum_height=self.chat_messages.setter("height"))
+        self._android_chat_labels = []
+        self._chat_photo_widgets = {}
+        self._chat_photo_render_revision = -1
+        self.chat_scroll.bind(on_touch_down=self.on_chat_touch_down)
+        self.chat_scroll.add_widget(self.chat_messages)
+        root.add_widget(self.chat_scroll)
+        self.chat_view = self.chat_messages
+        self.render_chat_text()
 
         # ---------------------------------------------------------
         # Message input
@@ -537,6 +465,12 @@ class AIScreen(Screen):
         self.gallery_btn.bind(on_release=lambda *_: self.open_photo_picker("gallery"))
         photo_toolbar.add_widget(self.camera_btn)
         photo_toolbar.add_widget(self.gallery_btn)
+        self.uploaded_photo_btn = Button(
+            text="Show Uploaded Photo", disabled=True, size_hint_x=1.6,
+            font_size=min(ai_ui["message_button_font"], font(14)) if platform == "android" else ai_ui["message_button_font"],
+        )
+        self.uploaded_photo_btn.bind(on_release=self._show_uploaded_photo_button)
+        photo_toolbar.add_widget(self.uploaded_photo_btn)
         root.add_widget(photo_toolbar)
 
         self.photo_panel = BoxLayout(orientation="horizontal", spacing=height(5),
@@ -937,25 +871,8 @@ class AIScreen(Screen):
             )
 
     def render_chat_text(self):
-        """
-        Render the complete saved conversation into the visible widget.
-
-        Android uses multiple small markup Labels inside one ScrollView.
-        This avoids the giant-texture failure of one long Label while keeping
-        URLs blue, underlined, and clickable.
-
-        Desktop keeps its existing single markup Label.
-        """
-        if platform == "android":
-            self._render_android_chat_blocks()
-            return
-
-        if not hasattr(self, "chat_view"):
-            return
-
-        self.chat_view.text = self.format_chat_links(
-            self.chat_text
-        )
+        """Render text blocks and session-only uploaded-photo thumbnails."""
+        self._render_android_chat_blocks()
 
     @staticmethod
     def _split_chat_blocks(text):
@@ -982,74 +899,143 @@ class AIScreen(Screen):
         ]
 
     def _render_android_chat_blocks(self):
-        """Update Android Conversation labels without rebuilding unnecessarily."""
+        """Reuse labels while streaming; add local thumbnails beside their upload."""
         if not hasattr(self, "chat_messages"):
             return
-
-        blocks = self._split_chat_blocks(
-            self.chat_text
-        )
-
-        labels = getattr(
-            self,
-            "_android_chat_labels",
-            [],
-        )
-
-        # Rebuild only when a new conversation block was added/removed.
-        # During streamed AI output the number of blocks normally stays the
-        # same, so only the last Label's text changes.
-        if len(labels) != len(blocks):
+        blocks = self._split_chat_blocks(self.chat_text)
+        labels = getattr(self, "_android_chat_labels", [])
+        store = self._conversation_photos()
+        revision = store.revision
+        thumbnails = getattr(self, "_chat_photo_widgets", {})
+        if len(labels) != len(blocks) or getattr(self, "_chat_photo_render_revision", -1) != revision:
             self.chat_messages.clear_widgets()
+            for key in list(thumbnails):
+                if store.get(key) is None:
+                    widget = thumbnails.pop(key)
+                    if hasattr(widget, "texture"):
+                        widget.texture = None
+                    widget._m12_core = None
+            # Keep the existing labels on streaming updates and retained textures
+            # on subsequent messages. No paths or image bytes enter chat_text.
             labels = []
-
-            for block in blocks:
+            for index, block in enumerate(blocks):
                 label = Label(
-                    text=self.format_chat_links(
-                        block
-                    ),
-                    markup=True,
-                    font_size=ai_layout()["android_chat_font"],
-                    size_hint_y=None,
-                    halign="left",
-                    valign="top",
-                    color=(
-                        0.95,
-                        0.95,
-                        0.95,
-                        1,
-                    ),
-                    padding=(
-                        height(6),
-                        height(6),
-                    ),
+                    text=self.format_chat_links(block), markup=True,
+                    font_size=ai_layout()["android_chat_font" if platform == "android" else "chat_font"],
+                    size_hint_y=None, halign="left", valign="top",
+                    color=(0.95, 0.95, 0.95, 1), padding=(height(6), height(6)),
                 )
-
-                label.bind(
-                    width=self._update_chat_label_width,
-                    texture_size=self._update_chat_label_height,
-                    on_ref_press=self.open_chat_url,
-                )
-
+                label.bind(width=self._update_chat_label_width,
+                           texture_size=self._update_chat_label_height,
+                           on_ref_press=self.open_chat_url)
                 labels.append(label)
-                self.chat_messages.add_widget(
-                    label
-                )
-
+                self.chat_messages.add_widget(label)
+                payload = store.get(index)
+                if payload is not None and block.startswith("You:\n[Photo attached]"):
+                    if index not in thumbnails:
+                        from services.conversation_photos import create_photo_thumbnail
+                        try:
+                            thumbnails[index] = create_photo_thumbnail(
+                                payload, lambda *_args, key=index: self._open_conversation_photo(key),
+                                height(115))
+                        except Exception:
+                            # Still offer a local open action if the preview could not decode.
+                            button = Button(text="Open uploaded photo", size_hint_y=None, height=height(44))
+                            button.bind(on_release=lambda *_args, key=index: self._open_conversation_photo(key))
+                            thumbnails[index] = button
+                    self.chat_messages.add_widget(thumbnails[index])
             self._android_chat_labels = labels
+            self._chat_photo_widgets = thumbnails
+            self._chat_photo_render_revision = revision
             return
 
-        # Streaming update: reuse existing widgets and update only changed text.
-        for label, block in zip(
-            labels,
-            blocks,
-        ):
-            rendered = self.format_chat_links(
-                block
-            )
-
+        for label, block in zip(labels, blocks):
+            rendered = self.format_chat_links(block)
             if label.text != rendered:
                 label.text = rendered
+
+    def _conversation_photos(self):
+        from services.conversation_photos import ConversationPhotos
+        store = getattr(self, "_conversation_photo_store", None)
+        if store is None:
+            store = ConversationPhotos()
+            self._conversation_photo_store = store
+        return store
+
+    def _open_conversation_photo(self, index):
+        """Display only the exact normalized JPEG retained for this chat block."""
+        import io
+        from kivy.core.image import Image as CoreImage
+        payload = self._conversation_photos().get(index)
+        if payload is None:
+            return False
+        try:
+            for existing in list(getattr(self, "_chat_photo_popups", [])):
+                existing.dismiss()
+            thumb = getattr(self, "_chat_photo_widgets", {}).get(index)
+            core = getattr(thumb, "_m12_core", None)
+            if core is None:
+                core = CoreImage(io.BytesIO(payload), ext="jpg", nocache=True)
+            picture = Image(texture=core.texture, fit_mode="contain", nocache=True)
+            content = BoxLayout(orientation="vertical", spacing=height(8), padding=height(8))
+            content.add_widget(picture)
+            close = Button(text="Close", size_hint_y=None, height=height(48), font_size=font(18))
+            content.add_widget(close)
+            popup = Popup(title="Uploaded Photo", content=content, size_hint=(0.95, 0.90))
+            popups = getattr(self, "_chat_photo_popups", [])
+            self._chat_photo_popups = popups
+            popups.append(popup)
+            def dismissed(*args):
+                picture.texture = None
+                if popup in popups:
+                    popups.remove(popup)
+            # Reuse the thumbnail texture and keep the underlying CoreImage alive
+            # only until the popup closes.
+            picture._m12_core = core
+            def release(*args):
+                picture._m12_core = None
+                dismissed()
+            popup.bind(on_dismiss=release)
+            close.bind(on_release=lambda *_: popup.dismiss())
+            popup.open()
+            return True
+        except Exception:
+            self.show_voice_notice("Unable to display the uploaded photograph.")
+            return False
+
+    def _show_uploaded_photo_button(self, *args):
+        answer = self._handle_local_photo_request("Show Uploaded Photo")
+        if answer:
+            self.voice_status.text = answer
+
+    def _handle_local_photo_request(self, text):
+        from services.conversation_photos import is_local_photo_request
+        if not is_local_photo_request(text):
+            return None
+        russian = (getattr(self, "voice_language", "") == "ru" or
+                   bool(re.search(r"[А-Яа-яЁё]", str(text))))
+        index = self._conversation_photos().latest()
+        if index is None:
+            return ("В этой беседе нет загруженной фотографии." if russian else
+                    "There is no uploaded photo in this conversation.")
+        if not self._open_conversation_photo(index):
+            return ("Не удалось показать загруженную фотографию." if russian else
+                    "Unable to display the uploaded photograph.")
+        return ("Вот загруженная фотография." if russian else
+                "Here is the uploaded photograph.")
+
+    def _clear_conversation_photos(self):
+        for popup in list(getattr(self, "_chat_photo_popups", [])):
+            popup.dismiss()
+        for widget in getattr(self, "_chat_photo_widgets", {}).values():
+            if hasattr(widget, "texture"):
+                widget.texture = None
+            widget._m12_core = None
+        self._chat_photo_widgets = {}
+        store = getattr(self, "_conversation_photo_store", None)
+        if store is not None:
+            store.clear()
+        self._photo_chat_index = None
 
     # -------------------------------------------------------------
     # Clickable URLs in Conversation
@@ -2178,11 +2164,15 @@ class AIScreen(Screen):
                 )
             ).strip()
 
-            preview = AsyncImage(
-                source=image_url,
-                allow_stretch=True,
-                keep_ratio=True,
-            )
+            if platform == "macosx":
+                from utils.macos_image_search import create_mac_search_preview
+                preview = create_mac_search_preview(item)
+            else:
+                preview = AsyncImage(
+                    source=image_url,
+                    allow_stretch=True,
+                    keep_ratio=True,
+                )
 
             preview._m12_image_index = index
             preview.bind(
@@ -2298,11 +2288,15 @@ class AIScreen(Screen):
             padding=height(8),
         )
 
-        large_image = AsyncImage(
-            source=image_url,
-            allow_stretch=True,
-            keep_ratio=True,
-        )
+        if platform == "macosx":
+            from utils.macos_image_search import create_mac_search_preview
+            large_image = create_mac_search_preview(item)
+        else:
+            large_image = AsyncImage(
+                source=image_url,
+                allow_stretch=True,
+                keep_ratio=True,
+            )
 
         buttons = BoxLayout(
             orientation="horizontal",
@@ -3929,6 +3923,11 @@ class AIScreen(Screen):
             try:
                 if generation != self._voice_generation:
                     return
+                local_photo_answer = self._handle_local_photo_request(text)
+                if local_photo_answer is not None:
+                    result_holder["handled"] = True
+                    result_holder["answer"] = local_photo_answer
+                    return
                 handled, answer = (
                     self.ai_router.process_local(
                         message=text,
@@ -4481,6 +4480,8 @@ class AIScreen(Screen):
         blocked = self._photo_input_blocked()
         self.camera_btn.disabled = blocked
         self.gallery_btn.disabled = blocked
+        if hasattr(self, "uploaded_photo_btn"):
+            self.uploaded_photo_btn.disabled = self._conversation_photos().latest() is None
         photo = self._pending_photo
         self.photo_panel.height = height(82) if photo else 0
         self.photo_panel.opacity = 1 if photo else 0
@@ -4745,8 +4746,23 @@ class AIScreen(Screen):
         except Exception:
             self._finish_photo_selection(None, "Unable to open camera. Check system camera permissions.")
             return
+        # macOS AVFoundation may supply a sideways portrait-sized frame.
+        # Keep the native camera running, but draw its texture separately so
+        # the orientation of the saved photo exactly matches the preview.
+        mac_camera = platform == "macosx"
         try:
-            popup, status, _, capture, cancel = self._desktop_camera_dialog(camera)
+            if mac_camera:
+                from utils.macos_camera_orientation import create_macos_camera_preview
+                preview = create_macos_camera_preview()
+            else:
+                preview = camera
+            popup, status, actions, capture, cancel = self._desktop_camera_dialog(preview)
+            rotate = None
+            if mac_camera:
+                rotate = Button(text="Rotate", disabled=True, font_size=font(18),
+                                size_hint_x=0.65)
+                rotate.bind(on_release=preview.rotate)
+                actions.add_widget(rotate, index=1)
         except Exception:
             camera.play = False
             raise
@@ -4756,6 +4772,10 @@ class AIScreen(Screen):
 
         def refresh(dt):
             if camera.texture is not None:
+                if mac_camera:
+                    if not preview.refresh(camera.texture):
+                        return True
+                    rotate.disabled = False
                 capture.disabled = False
                 status.text = "Live camera preview"
             elif time.monotonic() >= deadline:
@@ -4768,6 +4788,8 @@ class AIScreen(Screen):
             if tick[0] is not None:
                 tick[0].cancel()
             camera.play = False
+            if mac_camera:
+                preview.release()
             if not selected[0]:
                 self._finish_photo_selection(None, None)
 
@@ -4777,7 +4799,10 @@ class AIScreen(Screen):
             fd, path = tempfile.mkstemp(prefix="m12_capture_", suffix=".png")
             os.close(fd)
             try:
-                camera.texture.save(path, flipped=False)
+                if mac_camera:
+                    preview.save(path)
+                else:
+                    camera.texture.save(path, flipped=False)
             except Exception:
                 Path(path).unlink(missing_ok=True)
                 popup.dismiss()
@@ -4792,7 +4817,7 @@ class AIScreen(Screen):
         cancel.bind(on_release=lambda *_: popup.dismiss())
         try:
             popup.open()
-            tick[0] = Clock.schedule_interval(refresh, 0.1)
+            tick[0] = Clock.schedule_interval(refresh, 1 / 30 if mac_camera else 0.1)
         except Exception:
             camera.play = False
             popup.dismiss()
@@ -5180,6 +5205,7 @@ class AIScreen(Screen):
         self._photo_disposed = True
         self._cancel_linux_camera_capture()
         self.remove_pending_photo()
+        self._clear_conversation_photos()
 
     def send_attached_photo(self, question="", by_voice=False):
         photo = getattr(self, "_pending_photo", None)
@@ -5226,8 +5252,9 @@ class AIScreen(Screen):
                 self._schedule_voice_callback(
                     lambda dt: self._photo_send_failed(), generation=generation)
 
-        # Put the question in chat before the answer can arrive, but never
-        # store image bytes or the local photo path in conversation history.
+        # Associate the accepted photo with this exact in-memory chat block.
+        # The persisted transcript still contains only the plain placeholder.
+        self._photo_chat_index = len(self._split_chat_blocks(self.chat_text))
         self.append_message(speaker="You", message="[Photo attached]" +
                             ((" " + question) if not by_voice else " (voice question)"))
         threading.Thread(target=worker, name="M12PhotoSend", daemon=True).start()
@@ -5235,7 +5262,18 @@ class AIScreen(Screen):
     def _photo_send_finished(self, photo, question, by_voice):
         self._photo_sending = False
         if self._pending_photo is photo:
+            index = getattr(self, "_photo_chat_index", None)
+            blocks = self._split_chat_blocks(self.chat_text)
+            if (not getattr(self, "_photo_disposed", False) and isinstance(index, int)
+                    and 0 <= index < len(blocks) and blocks[index].startswith("You:\n[Photo attached]")):
+                try:
+                    self._conversation_photos().remember(index, photo.path)
+                except (OSError, TypeError, ValueError):
+                    self.log_system("ERROR", "Photo was sent but its local preview could not be retained.")
             self.remove_pending_photo()
+            self._photo_chat_index = None
+            self._chat_refresh_pending = True
+            self.flush_chat_refresh()
         if by_voice:
             self._finish_realtime_started()
             self.voice_status.text = "Photo sent. Ask your question now."
@@ -5278,6 +5316,12 @@ class AIScreen(Screen):
             return
 
         if self.voice_is_busy or self.ai_is_busy or getattr(self, "_photo_selecting", False):
+            return
+
+        from services.conversation_photos import is_local_photo_request
+        if is_local_photo_request(user_message):
+            self.message_input.text = ""
+            self.process_message(user_message=user_message, source="typed")
             return
 
         if photo is not None:
@@ -5327,6 +5371,17 @@ class AIScreen(Screen):
             speaker="You",
             message=user_message,
         )
+
+        local_photo_answer = self._handle_local_photo_request(user_message)
+        if local_photo_answer is not None:
+            self.append_message(speaker="M12 AI", message=local_photo_answer)
+            self.ai_is_busy = False
+            self.set_controls_enabled(True)
+            self.voice_btn.text = "Stop Voice" if (self.realtime_voice_active or self.continuous_voice) else "Voice"
+            self.voice_status.text = local_photo_answer
+            if source == "voice" and self.continuous_voice and not self.realtime_voice_active:
+                self._schedule_voice_callback(self.begin_voice_cycle, 1.8)
+            return
 
         # Reserved mode commands always work in either mode and
         # never go to a plugin or OpenAI.
@@ -6181,10 +6236,14 @@ class AIScreen(Screen):
         self,
         instance=None,
     ):
-        if self.voice_is_busy or self.ai_is_busy:
+        if self.voice_is_busy or self.ai_is_busy or getattr(self, "_photo_sending", False) or getattr(self, "_photo_selecting", False):
             return
 
+        store = getattr(self, "_conversation_photo_store", None)
+        if store is not None and store.indices() and self.realtime_voice_service is not None:
+            self.stop_realtime_voice()
         self.remove_pending_photo()
+        self._clear_conversation_photos()
         self.continuous_voice = False
         self.voice_btn.text = "Voice"
 

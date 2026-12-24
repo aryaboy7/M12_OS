@@ -21,7 +21,7 @@ def load(name):
 
 
 release = load("release")
-zorin = load("zorin_release")
+zorin = load("release_linux")
 launcher = load("m12os_zorin_launcher")
 
 
@@ -142,7 +142,7 @@ class ProductionTests(unittest.TestCase):
         self.assertEqual((dev / "data/memory/permanent.json").read_bytes(), b"memory")
 
     def test_production_tools_are_source_only_not_android_payload(self):
-        for name in ("tools/zorin_release.py", "tools/m12os_zorin_launcher.py"):
+        for name in ("tools/release_linux.py", "tools/m12os_zorin_launcher.py"):
             self.assertTrue(release.release_file(name))
             self.assertFalse(release.build_file(name))
             self.assertFalse(release.runtime_file(name))
@@ -211,9 +211,12 @@ class ProductionTests(unittest.TestCase):
             zorin.build_zorin_deb(stage, files, manifest, source, "0.5.17",
                                   attempt, None, "3.12")
 
-    def test_release_publishes_three_artifacts_and_verifies_all_digests(self):
+    def test_release_requires_all_artifacts_and_verifies_all_digests(self):
         source = (ROOT / "tools/release.py").read_text()
-        self.assertIn("artifacts = [update, apk, deb]", source)
+        self.assertIn("len(artifacts) == 5", source)
+        self.assertIn("artifacts.append(deb)", source)
+        self.assertIn("artifacts.append(apk)", source)
+        self.assertIn("remote_builder.build_remote", source)
         self.assertIn("for p in artifacts[:-1]", source)
         self.assertIn("gh(\"release\", \"create\", tag, *map(str, artifacts)", source)
         self.assertIn("build_zorin_deb(stage, files", source)

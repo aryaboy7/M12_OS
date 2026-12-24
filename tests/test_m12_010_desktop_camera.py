@@ -114,8 +114,11 @@ class DesktopUiTests(unittest.TestCase):
                 self.children = []
                 self.texture = None
                 widgets.append(self)
-            def add_widget(self, child):
-                self.children.append(child)
+            def add_widget(self, child, index=None):
+                if index is None:
+                    self.children.append(child)
+                else:
+                    self.children.insert(index, child)
             def bind(self, **handlers):
                 self.handlers.update(handlers)
             def open(self):
@@ -154,8 +157,16 @@ class DesktopUiTests(unittest.TestCase):
         spinner.Spinner = Widget
         native_camera = types.ModuleType("kivy.uix.camera")
         native_camera.Camera = Widget
+        mac_preview = types.ModuleType("utils.macos_camera_orientation")
+        self.mac_preview = Widget()
+        self.mac_preview.refresh = Mock(return_value=True)
+        self.mac_preview.rotate = Mock()
+        self.mac_preview.save = Mock()
+        self.mac_preview.release = Mock()
+        mac_preview.create_macos_camera_preview = Mock(return_value=self.mac_preview)
         self.enterContext(patch.dict(sys.modules, {"kivy.core.image": core,
-                         "kivy.uix.spinner": spinner, "kivy.uix.camera": native_camera}))
+                         "kivy.uix.spinner": spinner, "kivy.uix.camera": native_camera,
+                         "utils.macos_camera_orientation": mac_preview}))
         self.enterContext(patch("os.access", return_value=True))
         self.enterContext(patch("shutil.which", return_value="/usr/bin/ffmpeg"))
         self.prepare = Mock(return_value=Mock(preview_only=False))
@@ -246,10 +257,24 @@ class DesktopUiTests(unittest.TestCase):
                 device.texture = Mock()
                 self.events[-1].callback(0.1)
                 self.assertFalse(capture.disabled)
+                if plat == "macosx":
+                    self.mac_preview.refresh.assert_called_once_with(device.texture)
+                    rotate = self.widget(text="Rotate")
+                    self.assertFalse(rotate.disabled)
+                    rotate.handlers["on_release"](rotate)
+                    self.mac_preview.rotate.assert_called_once_with(rotate)
+                else:
+                    self.assertFalse(any(getattr(w, "text", None) == "Rotate" for w in self.widgets))
                 capture.handlers["on_release"](capture)
                 self.assertFalse(device.play)
                 s._prepare_desktop_photo.assert_called_once()
                 path = Path(s._prepare_desktop_photo.call_args.args[0])
+                if plat == "macosx":
+                    self.mac_preview.save.assert_called_once_with(str(path))
+                    self.mac_preview.release.assert_called_once()
+                    device.texture.save.assert_not_called()
+                else:
+                    device.texture.save.assert_called_once_with(str(path), flipped=False)
                 path.unlink(missing_ok=True)
 
 if __name__ == "__main__":

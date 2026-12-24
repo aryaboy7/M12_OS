@@ -2221,6 +2221,14 @@ class RealtimeVoiceService:
             "Never delay a required search until a later user turn."
         )
 
+        instructions += (
+            "\n\nUPLOADED PHOTO RULE: If the user asks to redisplay their own attached "
+            "or previously uploaded photograph, call show_uploaded_photo. Never replace "
+            "their photo with a public search result or infer a search subject from it. "
+            "For questions about what the photo shows, answer normally. Public subject "
+            "pictures still use show_images."
+        )
+
         if memory_context:
             instructions += (
                 "\n\n"
@@ -2282,11 +2290,10 @@ class RealtimeVoiceService:
                     "type": "function",
                     "name": "show_images",
                     "description": (
-                        "Display pictures in the M12 AI screen. Use this tool "
-                        "when the user wants to see pictures, images, photos, "
-                        "portraits, or other visual examples. Resolve pronouns "
-                        "and references from the conversation in any language "
-                        "before calling the tool. Pass clean subject names only."
+                        "Search the public internet and display pictures of external subjects. "
+                        "Never use this tool to redisplay the user's attached, uploaded, or "
+                        "captured photo; use show_uploaded_photo instead. "
+                        "Pass clean public subject names only."
                     ),
                     "parameters": {
                         "type": "object",
@@ -2305,6 +2312,17 @@ class RealtimeVoiceService:
                         "required": ["subjects"],
                         "additionalProperties": False,
                     },
+                },
+                {
+                    "type": "function",
+                    "name": "show_uploaded_photo",
+                    "description": (
+                        "Display the most recent photograph the user uploaded in this "
+                        "conversation, without searching the internet or sending the photo again. "
+                        "Use for requests like 'Show Uploaded Photo' or 'покажи загруженную фотографию'. "
+                        "Do not use for image analysis or public subjects."
+                    ),
+                    "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
                 },
                 {
                     "type": "function",
@@ -2852,10 +2870,12 @@ class RealtimeVoiceService:
                     transcript
                 )
 
-                # AI Mode is owned by OpenAI Realtime. Do not run the
-                # legacy local skill router against natural-language
-                # transcripts here. Realtime resolves intent and calls
-                # structured M12 tools when device capabilities are needed.
+                # One narrow local exception: never turn an explicit request
+                # to redisplay the user's uploaded photograph into a web search.
+                if self._handle_uploaded_photo_transcript(transcript):
+                    continue
+
+                # Other natural-language requests are resolved by Realtime tools.
                 self._emit_status(
                     "Realtime answering..."
                 )
@@ -3066,6 +3086,8 @@ class RealtimeVoiceService:
             output = self._execute_show_images_tool(
                 raw_arguments
             )
+        elif name == "show_uploaded_photo":
+            output = self._execute_show_uploaded_photo_tool()
         elif name == "web_search":
             if (
                 self._web_search_used_this_turn
@@ -3715,6 +3737,28 @@ class RealtimeVoiceService:
             connection
         )
 
+    def _handle_uploaded_photo_transcript(self, transcript):
+        from services.conversation_photos import is_local_photo_request
+        if not is_local_photo_request(transcript):
+            return False
+        handled, answer = self._route_local_request(transcript)
+        if handled and answer:
+            self._emit_local_answer(answer)
+        elif not handled and not self._stop_event.is_set():
+            self._emit_local_answer(
+                "Не удалось показать загруженную фотографию." if self.language == "ru"
+                else "Unable to display the uploaded photograph.")
+        # Even if local rendering failed, never send this turn to image search.
+        return True
+
+    def _execute_show_uploaded_photo_tool(self):
+        from services.conversation_photos import LOCAL_PHOTO_TOOL
+        handled, answer = self._route_local_request(LOCAL_PHOTO_TOOL)
+        if not handled:
+            return {"ok": False, "message": "Local photo display is unavailable."}
+        # The model receives only the display status, never the attachment bytes.
+        return {"ok": bool(answer), "message": answer or "Photo display cancelled."}
+
     def _execute_show_images_tool(
         self,
         raw_arguments,
@@ -3756,6 +3800,9 @@ class RealtimeVoiceService:
                 "error": "No image subjects were supplied.",
             }
 
+        from services.conversation_photos import is_local_photo_request
+        if len(subjects) == 1 and is_local_photo_request("show " + subjects[0]):
+            return self._execute_show_uploaded_photo_tool()
         command = (
             "__M12_IMAGE_SUBJECTS__:"
             + json.dumps(subjects, ensure_ascii=False)

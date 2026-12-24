@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""M12 OS: one-command Zorin production + Android + App Update release."""
+"""M12 OS: one coordinated Linux, Android, macOS and Windows production release."""
 from __future__ import annotations
 
 import argparse
@@ -45,7 +45,13 @@ RUNTIME_EXACT = {"main.py", "config/version.py", "data/sounds/reminder.wav",
                  "data/sounds/reminder2.wav"} | ANDROID_ICON_EXACT
 BUILD_EXACT = {"buildozer.spec", "requirements.txt", "tools/p4a_hooks.py"}
 RELEASE_EXACT = {"tools/release.py", "tools/README_release.txt",
-                 "tools/zorin_release.py", "tools/m12os_zorin_launcher.py"} | DESKTOP_ICON_EXACT
+                 "tools/zorin_release.py", "tools/m12os_zorin_launcher.py",
+                 "tools/release_linux.py", "tools/release_android.py",
+                 "tools/release_macos.py", "tools/release_windows.py",
+                 "tools/macos_bootstrap.py", "tools/windows_bootstrap.py",
+                 "tools/M12OSLauncher.c", "tools/release_snapshot.py",
+                 "tools/remote_builder.py", "tools/release_resume.py", "tools/README_multiplatform_release.txt",
+                 "utils/macos_aec_bridge.swift"} | DESKTOP_ICON_EXACT
 BLOCKED_PARTS = {"__pycache__", "backups", "updates", "logs", "current_phone_snapshot",
                  "phone_data_before_restore", "restore_payload", "recovered_m12_data"}
 REL_VERSION = re.compile(r"\d+\.\d+\.\d+")
@@ -213,7 +219,7 @@ def choose_sources():
         require(path.is_file() and not path.is_symlink()
                 and not any(parent.is_symlink() for parent in path.parents if parent != REPO),
                 f"Missing file or symlink in release inputs: {name}")
-        if path.suffix in {".py", ".kv", ".java", ".xml", ".kt", ".txt", ".json", ".spec", ".sh"}:
+        if path.suffix in {".py", ".kv", ".java", ".xml", ".kt", ".txt", ".json", ".spec", ".sh", ".c", ".swift"}:
             payload = path.read_bytes()
             # The release script itself contains the detector pattern strings.
             if name != "tools/release.py":
@@ -584,45 +590,98 @@ def remote_preflight(tag, ver, releases=None):
     return branch, head
 
 
+PLATFORMS = ("linux", "android", "macos", "windows")
+
+
+def selected_platforms(value, build_only):
+    values = value.split(",") if value else list(PLATFORMS)
+    require(len(values) == len(set(values)) and set(values) <= set(PLATFORMS) and values,
+            "Choose linux,android,macos,windows with no duplicates")
+    require(build_only or set(values) == set(PLATFORMS),
+            "Publishing requires all four platforms; subset builds are build-only")
+    return tuple(p for p in PLATFORMS if p in values)
+
+
 def main():
     os.chdir(REPO)
-    require((REPO / ".git").exists(), "Run from the M12 OS repository")
-    for tool in ("git", "gh", "buildozer"):
-        require(shutil.which(tool), f"Required tool not found: {tool}")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", help="Optional explicit X.Y.Z override; default increments after successful publication")
+    parser.add_argument("--version", help="Optional explicit X.Y.Z release version")
     parser.add_argument("--notes", help="Optional user-facing release notes")
+    parser.add_argument("--build-only", action="store_true",
+                        help="Build current source version without GitHub changes")
+    parser.add_argument("--platforms", help="Comma-separated subset for build-only")
+    parser.add_argument("--mac-host", help="SSH alias for Apple Silicon Mac (default m12-mac)")
+    parser.add_argument("--windows-host", help="SSH alias for x64 Windows (default m12-windows)")
+    parser.add_argument("--resume", type=Path, help="Resume an earlier verified local build; reuse DEB/APK and completed native artifacts")
     args = parser.parse_args()
+    platforms = selected_platforms(args.platforms, args.build_only)
+    require(sys.platform.startswith("linux"), "Run the master coordinator on the Zorin build host")
+    require((REPO / ".git").exists(), "Run from the M12 OS repository")
+    from release_linux import ZorinReleaseError, build_zorin_deb, check_zorin_host
+    import release_android
+    import remote_builder
+    from release_snapshot import create_snapshot, REMOTE_TOOLS
+    import release_resume
+    for tool in ("git",) + (() if args.build_only else ("gh",)) + (("buildozer",) if "android" in platforms else ()):
+        require(shutil.which(tool), f"Required tool not found: {tool}")
     current, cfg = read_version(REPO)
-    releases = list_releases()
-    ver = select_release_version(current, releases, args.version)
-    tag = "M12_OS" + ver
-    if current == ver:
-        print(f"Using prepared, unpublished version {ver}", flush=True)
+    if args.build_only:
+        require(args.version is None or args.version == current,
+                "Build-only uses the current source version; it never increments it")
+        ver = current
+        branch = start_head = None
     else:
-        print(f"Selected next release version: {current} → {ver}", flush=True)
-    print(f"\nM12 OS {ver} — one-command Zorin + Android release\n", flush=True)
-    branch, start_head = remote_preflight(tag, ver, releases=releases)
-    env = clean_build_env()
-    tools = sdk_tools(cfg)
-    expected_version_code(ver, cfg["app"]["android.minapi"])
-    from zorin_release import ZorinReleaseError, build_zorin_deb, check_zorin_host
-    try:
-        python_minor = check_zorin_host()
-    except ZorinReleaseError as error:
-        raise ReleaseError(str(error)) from error
-    native_cache = find_native_cache(REPO)
-    generated = expected_buildozer_files()
-    set_version(REPO, current, ver)
+        releases = list_releases()
+        ver = select_release_version(current, releases, args.version)
+        branch, start_head = remote_preflight("M12_OS" + ver, ver, releases=releases)
+    previous = None
+    if args.resume is not None:
+        require(not args.build_only and current == ver,
+                "Resume uses the current prepared unpublished release version")
+        previous = release_resume.resolve_attempt(args.resume, ver)
+        print("Resuming verified release attempt:", previous, flush=True)
+    tag = "M12_OS" + ver
+    print(f"\nM12 OS {ver} — {', '.join(platforms)} {'local build' if args.build_only else 'coordinated release'}\n",
+          flush=True)
+    # A failed or unconfigured native host never increments a version.
+    hosts = {}
+    for platform, override in (("macos", args.mac_host), ("windows", args.windows_host)):
+        if platform in platforms:
+            hosts[platform] = remote_builder.target_for(platform, override)
+            if not release_resume.has_result(previous, platform):
+                remote_builder.preflight(platform, hosts[platform])
+    if "android" in platforms:
+        env = clean_build_env()
+        tools = sdk_tools(cfg)
+        expected_version_code(ver, cfg["app"]["android.minapi"])
+        native_cache = None if previous is not None else find_native_cache(REPO)
+        generated = expected_buildozer_files()
+    else:
+        keep = {"HOME", "PATH", "LANG", "LANGUAGE", "USER", "LOGNAME", "TERM",
+                "VIRTUAL_ENV", "TMPDIR", "TZ"}
+        env = {k: v for k, v in os.environ.items() if k in keep or k.startswith("LC_")}
+    if "linux" in platforms:
+        try:
+            python_minor = check_zorin_host()
+        except ZorinReleaseError as error:
+            raise ReleaseError(str(error)) from error
+    if not args.build_only:
+        set_version(REPO, current, ver)
     files, changes, ignored = choose_sources()
-    require({"tools/zorin_release.py", "tools/m12os_zorin_launcher.py"} <= files.keys(),
-            "Zorin production release tools missing from approved source snapshot")
+    if previous is not None:
+        release_resume.verify_previous_source(sys.modules[__name__], previous, files)
+    required_tools = {"tools/release_linux.py", "tools/release_android.py",
+                      "tools/m12os_zorin_launcher.py", "tools/release.py", "tools/remote_builder.py"} | REMOTE_TOOLS
+    require(required_tools <= files.keys(), "Missing release architecture tools in approved snapshot")
+    if "macos" in platforms:
+        require({"utils/macos_aec_bridge.swift", "assets/icons/m12os.icns"} <= files.keys(),
+                "Missing Mac native source or icon")
+    if "windows" in platforms:
+        require("assets/icons/m12os.ico" in files, "Missing Windows icon")
     print("Release source changes:", *(changes or ["(none)"]), sep="\n  ")
     print(f"Ignoring {len(ignored)} unrelated working-tree paths. No personal files staged.")
     output = Path.home() / "Downloads" / ("M12_OS_v" + ver)
     output.mkdir(parents=True, exist_ok=True)
-    # New directories for every attempt; tests cannot alter the user's data or
-    # the source copy subsequently sent to Buildozer.
     attempt = Path(tempfile.mkdtemp(prefix="release-", dir=output))
     test_stage = attempt / "test-source"
     for name in files:
@@ -634,29 +693,55 @@ def main():
     stage = attempt / "android-build"
     stage.mkdir()
     make_stage(files, stage)
-    attach_native_cache(stage, native_cache)
     update = attempt / ("M12_OS" + ver.replace(".", "_") + ".zip")
     shipped = make_update_zip(files, stage, update)
     print(f"App Update ZIP (application code and approved assets): {len(shipped)} files", flush=True)
-    try:
-        deb = build_zorin_deb(stage, files, [n for n in files if runtime_file(n)],
-                              test_stage / "tools/m12os_zorin_launcher.py", ver,
-                              attempt, env, python_minor)
-    except ZorinReleaseError as error:
-        raise ReleaseError(str(error)) from error
+    artifacts = [update]
+    deb = None
+    snapshot = None
+    if previous is not None:
+        deb, apk, snapshot = release_resume.reuse_local(
+            sys.modules[__name__], previous, attempt, files, ver, cfg, env, tools, generated)
+        artifacts.append(deb)
+        artifacts.append(apk)
+    else:
+        if "linux" in platforms:
+            try:
+                deb = build_zorin_deb(stage, files, [n for n in files if runtime_file(n)],
+                                      test_stage / "tools/m12os_zorin_launcher.py", ver,
+                                      attempt, env, python_minor)
+            except ZorinReleaseError as error:
+                raise ReleaseError(str(error)) from error
+            artifacts.append(deb)
+        if "android" in platforms:
+            attach_native_cache(stage, native_cache)
+            apk = release_android.build_android(sys.modules[__name__], stage, attempt, ver,
+                                                cfg, files, env, tools, generated)
+            artifacts.append(apk)
     verify_snapshot(files)
-    run(["buildozer", "android", "debug"], cwd=stage, env=env)
-    apk_candidates = list((stage / "bin").glob("*.apk"))
-    require(len(apk_candidates) == 1, "Expected exactly one newly built APK")
-    apk = attempt / apk_candidates[0].name
-    shutil.copy2(apk_candidates[0], apk)
-    verify_apk(apk, ver, tools, files, env, cfg["app"]["android.minapi"], generated)
+    if hosts:
+        if snapshot is None:
+            snapshot = attempt / "native-source.zip"
+            create_snapshot(test_stage, files, ver, snapshot, lambda n: runtime_file(n)
+                            or n in REMOTE_TOOLS or n in {"requirements.txt", "utils/macos_aec_bridge.swift"}
+                            or n in DESKTOP_ICON_EXACT)
+        for platform, host in hosts.items():
+            if release_resume.has_result(previous, platform):
+                artifacts.append(release_resume.reuse_native(
+                    sys.modules[__name__], remote_builder, previous, attempt, snapshot, platform, ver))
+            else:
+                artifacts.append(remote_builder.build_remote(platform, host, snapshot, ver, attempt))
     verify_snapshot(files)
+    if args.build_only:
+        print("\nVerified build-only artifacts:", *map(str, artifacts), sep="\n  ")
+        print("No version increment, commit, tag or GitHub publication.")
+        return
+    require(len(artifacts) == 5 and len({p.name for p in artifacts}) == 5,
+            "All four installers and App Update ZIP must be present before publication")
     require(git("rev-parse", "HEAD") == start_head, "Git commit changed during release")
     require(not git("diff", "--cached", "--name-only"), "Git index changed during release")
     new_files, new_changes, _ = choose_sources()
     require(new_files == files and new_changes == changes, "Release inputs changed")
-    artifacts = [update, apk, deb]
     checksums = attempt / "SHA256SUMS.txt"
     artifact_digests = {p.name: digest(p) for p in artifacts}
     checksums.write_text("".join(f"{artifact_digests[p.name]}  {p.name}\n" for p in artifacts))
@@ -667,8 +752,8 @@ def main():
         print(f"  {p} ({p.stat().st_size:,} bytes)")
     print("\nGitHub publication will commit ONLY the listed release changes, push the branch,\n"
           "create a draft, verify uploaded asset names/sizes and then publish as Latest.\n"
-          "The APK retains the existing debug signing identity. No user data is included.\n"
-          "Review the filenames above before confirming.")
+          "The APK retains the existing debug signing identity; Mac is ad-hoc signed, Windows unsigned. No user data is included.\n"
+          "Review the filenames and install-test the native desktop packages before confirming.")
     if input(f"Type PUBLISH {ver} to continue: ").strip() != f"PUBLISH {ver}":
         print("Publication cancelled. Verified files remain in Downloads.")
         return
@@ -690,8 +775,8 @@ def main():
             "Artifact changed before publication")
     run(["git", "push", "origin", "HEAD:refs/heads/" + branch])
     notes = (f"M12 OS {ver}\n\n" + ((args.notes + "\n\n") if args.notes else "") + "Automated regression tests passed. "
-             "Android APK signing identity, Zorin amd64 production installer and application-only App Update ZIP verified.\n"
-             "Android: use App Update to install the APK. Zorin: install the .deb with apt. "
+             "Android APK signing identity, Linux amd64, macOS arm64, Windows x64 packages and application-only App Update ZIP built.\n"
+             "Android: use App Update to install the APK. Zorin: install the .deb with apt. macOS: use the DMG (ad-hoc signed, not notarized). Windows: use the unsigned EXE installer. "
              "The ZIP remains available for source-only desktop App Update. Preserve existing app data.")
     gh("release", "create", tag, *map(str, artifacts), "--draft",
        "--title", f"M12 OS {ver}", "--target", commit, "--notes", notes)
@@ -720,7 +805,7 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (ReleaseError, subprocess.CalledProcessError, OSError, ValueError, EOFError) as error:
+    except (ReleaseError, subprocess.CalledProcessError, OSError, ValueError, EOFError, zipfile.BadZipFile) as error:
         print(f"\nRelease stopped: {error}\nNo unfinished draft is published automatically. "
               "If the failure happened during/after publication, inspect GitHub before retrying.",
               file=sys.stderr)

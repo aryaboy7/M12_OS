@@ -2,6 +2,7 @@ import html
 import json
 import re
 import ssl
+import time
 import urllib.parse
 import urllib.request
 from typing import Any
@@ -14,6 +15,19 @@ from services.skills.base_skill import BaseSkill, SkillResult
 SSL_CONTEXT = ssl.create_default_context(
     cafile=certifi.where()
 )
+
+
+class WikimediaAPIError(RuntimeError):
+    """An explicit API error must never be presented as zero search matches."""
+
+    def __init__(self, code, info=""):
+        self.code = str(code or "unknown")
+        self.info = " ".join(str(info or "").split())[:300]
+        super().__init__(f"{self.code}: {self.info}")
+
+    @property
+    def temporary(self):
+        return self.code in {"cirrussearch-too-busy-error", "maxlag", "ratelimited", "readonly"}
 
 
 class ImageSkill(BaseSkill):
@@ -39,6 +53,13 @@ class ImageSkill(BaseSkill):
     COMMONS_API = (
         "https://commons.wikimedia.org/w/api.php"
     )
+    WIKIPEDIA_APIS = {
+        "en": "https://en.wikipedia.org/w/api.php",
+        "ru": "https://ru.wikipedia.org/w/api.php",
+    }
+    # Avoid repeatedly hitting the same overloaded CirrusSearch service
+    # when a user asks for several pictures within a short interval.
+    _commons_busy_until = 0.0
 
     IMAGE_WORDS = {
         "picture",
@@ -252,10 +273,14 @@ class ImageSkill(BaseSkill):
             )
 
         try:
+            previous_fallback = bool(follow_up and self.last_results and
+                                     all(item.get("article_fallback") for item in self.last_results))
+            previous_urls = {item.get("image_url") for item in self.last_results} if previous_fallback else set()
             if (
                 not follow_up
                 or query != self.last_query
                 or not self.last_results
+                or previous_fallback
             ):
                 self.last_results = (
                     self._search_commons(
@@ -265,6 +290,11 @@ class ImageSkill(BaseSkill):
                 )
                 self.last_query = query
                 self.next_index = 0
+
+            if previous_fallback and self.last_results and all(
+                    item.get("article_fallback") and item.get("image_url") in previous_urls
+                    for item in self.last_results):
+                raise WikimediaAPIError("cirrussearch-too-busy-error", "No additional images are available yet.")
 
             if not self.last_results:
                 return SkillResult(
@@ -336,6 +366,12 @@ class ImageSkill(BaseSkill):
                 else f"Here are some images of {query}."
             )
 
+            if first.get("article_fallback"):
+                answer = (
+                    f"Поиск Wikimedia временно перегружен. Вот изображение из статьи: {query}."
+                    if russian else
+                    f"Wikimedia search is temporarily busy. Here is the available article image of {query}."
+                )
             return SkillResult(
                 handled=True,
                 answer=answer,
@@ -369,16 +405,19 @@ class ImageSkill(BaseSkill):
                 f"{type(error).__name__}: {error}"
             )
 
+            busy = isinstance(error, WikimediaAPIError) and error.temporary
             return SkillResult(
                 handled=True,
                 answer=(
-                    "Не удалось загрузить изображения."
-                    if russian
-                    else "I could not load images."
+                    ("Поиск Wikimedia временно перегружен. Попробуйте чуть позже."
+                     if russian else "Wikimedia image search is temporarily busy. Please try again shortly.")
+                    if busy else
+                    ("Не удалось загрузить изображения."
+                     if russian else "I could not load images.")
                 ),
                 confidence=1.0,
                 data={
-                    "type": "image_error",
+                    "type": "image_busy" if busy else "image_error",
                     "query": query,
                     "error": (
                         f"{type(error).__name__}: "
@@ -398,6 +437,8 @@ class ImageSkill(BaseSkill):
         resolved by the AI semantic router from conversation context.
         """
         images = []
+        busy = False
+        failed = False
 
         for subject in subjects:
             try:
@@ -413,9 +454,13 @@ class ImageSkill(BaseSkill):
                         subject,
                         limit=30,
                     )
-            except Exception:
+            except Exception as error:
+                print(f"ImageSkill subject search error: {type(error).__name__}: {error}")
+                busy = busy or (isinstance(error, WikimediaAPIError) and error.temporary)
+                failed = True
                 results = []
 
+            busy = busy or any(item.get("article_fallback") for item in results)
             best = self._pick_best_subject_image(
                 subject,
                 results,
@@ -434,7 +479,10 @@ class ImageSkill(BaseSkill):
         if not images:
             return SkillResult(
                 handled=True,
-                answer="I could not find suitable images for those subjects.",
+                answer=("Wikimedia image search is temporarily busy. Please try again shortly."
+                        if busy else "I could not load images for those subjects." if failed
+                        else "I could not find suitable images for those subjects."),
+                data={"type": "image_busy" if busy else "image_error" if failed else "image_not_found"},
                 confidence=1.0,
             )
 
@@ -449,7 +497,9 @@ class ImageSkill(BaseSkill):
 
         return SkillResult(
             handled=True,
-            answer="Here are the requested images.",
+            answer=("Here are the available images. Wikimedia search is temporarily busy."
+                    if busy or any(item.get("article_fallback") for item in images)
+                    else "Here are the requested images."),
             confidence=1.0,
             action="show_image_gallery",
             data={
@@ -903,46 +953,128 @@ class ImageSkill(BaseSkill):
             "iiextmetadatalanguage": "en",
         }
 
-        url = (
-            cls.COMMONS_API
-            + "?"
-            + urllib.parse.urlencode(
-                params
-            )
-        )
+        if time.monotonic() < cls._commons_busy_until:
+            return cls._fallback_or_busy(search_query)
+        try:
+            payload = cls._request_wikimedia(cls.COMMONS_API, params)
+        except WikimediaAPIError as error:
+            if error.code != "cirrussearch-too-busy-error":
+                raise
+            cls._commons_busy_until = time.monotonic() + 30
+            print(f"ImageSkill: Commons search temporarily busy; trying exact article image.")
+            return cls._fallback_or_busy(search_query, error)
+        return cls._parse_commons_pages(payload)
 
+    @classmethod
+    def _request_wikimedia(cls, endpoint, params, timeout=15):
+        url = endpoint + "?" + urllib.parse.urlencode(params)
         request = urllib.request.Request(
             url,
             headers={
-                "User-Agent": (
-                    "M12OS/0.5.3 "
-                    "(image-skill; Wikimedia Commons client)"
-                ),
+                "User-Agent": "M12OS (image-skill; https://github.com/aryaboy7/M12_OS)",
                 "Accept": "application/json",
             },
         )
+        with urllib.request.urlopen(request, timeout=timeout, context=SSL_CONTEXT) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("Unexpected Wikimedia response")
+        if "error" in payload:
+            error = payload["error"]
+            if not isinstance(error, dict):
+                raise WikimediaAPIError("unknown", "Unexpected Wikimedia API error")
+            raise WikimediaAPIError(error.get("code"), error.get("info"))
+        # New-style MediaWiki error formatting can return an errors list.
+        if payload.get("errors"):
+            error = payload["errors"][0]
+            if isinstance(error, dict):
+                raise WikimediaAPIError(error.get("code"), error.get("text") or error.get("info"))
+            raise WikimediaAPIError("unknown", "Wikimedia API error")
+        return payload
 
-        with urllib.request.urlopen(
-            request,
-            timeout=15,
-            context=SSL_CONTEXT,
-        ) as response:
-            payload = json.loads(
-                response.read().decode(
-                    "utf-8"
-                )
-            )
+    @staticmethod
+    def _response_pages(payload):
+        pages = payload.get("query", {}).get("pages", [])
+        # Support both MediaWiki JSON formats.
+        if isinstance(pages, dict):
+            pages = list(pages.values())
+        if not isinstance(pages, list):
+            raise ValueError("Unexpected Wikimedia page response")
+        return [page for page in pages if isinstance(page, dict)]
 
-        pages = (
-            payload.get(
-                "query",
-                {},
-            ).get(
-                "pages",
-                [],
-            )
+    @classmethod
+    def _fallback_or_busy(cls, query, error=None):
+        original = error or WikimediaAPIError("cirrussearch-too-busy-error", "Search is temporarily busy.")
+        try:
+            fallback = cls._exact_article_image(query)
+        except Exception as failure:
+            print(f"ImageSkill article fallback error: {type(failure).__name__}: {failure}")
+            fallback = []
+        if not fallback:
+            raise original
+        return fallback
+
+    @classmethod
+    def _exact_article_image(cls, query):
+        """Bypass CirrusSearch with an exact Wikipedia title and Commons file lookup.
+
+        Use only a freely licensed article image and preserve its Commons file
+        URL, attribution, license and source. Do not use a related article
+        search or substitute a different person on ambiguous names.
+        """
+        title = re.sub(r"\s+portrait$", "", str(query).strip(), flags=re.IGNORECASE)
+        if not title or len(title) > 200 or "|" in title:
+            return []
+        language = "ru" if cls._is_russian(title) else "en"
+        article = cls._request_wikimedia(
+            cls.WIKIPEDIA_APIS[language],
+            {"action": "query", "format": "json", "formatversion": "2",
+             "titles": title, "redirects": "1", "prop": "pageimages|pageprops",
+             "ppprop": "disambiguation", "piprop": "name|thumbnail",
+             "pilicense": "free", "pithumbsize": "960"},
+            timeout=6,
         )
+        pages = cls._response_pages(article)
+        if len(pages) != 1:
+            return []
+        page = pages[0]
+        if page.get("ns") != 0 or "missing" in page or "invalid" in page or "disambiguation" in (page.get("pageprops") or {}):
+            return []
+        filename = str(page.get("pageimage") or "").strip()
+        if not filename or "|" in filename:
+            return []
+        # Require the article's image to actually be hosted on Commons. This
+        # avoids an identically named local Wikipedia file falling back to the
+        # wrong Commons image.
+        thumbnail = str((page.get("thumbnail") or {}).get("source") or "")
+        parts = urllib.parse.urlsplit(thumbnail)
+        if parts.scheme != "https" or parts.hostname not in {"upload.wikimedia.org", "thumb.wikimedia.org"} or not parts.path.startswith("/wikipedia/commons/"):
+            return []
+        file_payload = cls._request_wikimedia(
+            cls.COMMONS_API,
+            {"action": "query", "format": "json", "formatversion": "2",
+             "titles": "File:" + filename.removeprefix("File:"), "redirects": "1",
+             "prop": "imageinfo", "iiprop": "url|mime|size|extmetadata",
+             "iiurlwidth": "960", "iiextmetadatalanguage": "en"},
+            timeout=6,
+        )
+        files = cls._parse_commons_pages(file_payload)
+        if len(files) != 1:
+            return []
+        item = files[0]
+        image = urllib.parse.urlsplit(item["image_url"])
+        if image.scheme != "https" or image.hostname not in {"upload.wikimedia.org", "thumb.wikimedia.org"} or not image.path.startswith("/wikipedia/commons/"):
+            return []
+        if item.get("mime") not in {"image/jpeg", "image/jpg", "image/png"}:
+            return []
+        item["article_fallback"] = True
+        item["article_title"] = str(page.get("title") or title)
+        item["subject"] = title
+        return [item]
 
+    @classmethod
+    def _parse_commons_pages(cls, payload):
+        pages = cls._response_pages(payload)
         results = []
         seen_urls = set()
 
