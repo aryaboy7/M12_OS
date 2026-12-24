@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""M12 OS: one-command tested, isolated Android + App Update release."""
+"""M12 OS: one-command Zorin production + Android + App Update release."""
 from __future__ import annotations
 
 import argparse
@@ -10,6 +10,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -43,7 +44,8 @@ DESKTOP_ICON_EXACT = {
 RUNTIME_EXACT = {"main.py", "config/version.py", "data/sounds/reminder.wav",
                  "data/sounds/reminder2.wav"} | ANDROID_ICON_EXACT
 BUILD_EXACT = {"buildozer.spec", "requirements.txt", "tools/p4a_hooks.py"}
-RELEASE_EXACT = {"tools/release.py", "tools/README_release.txt"} | DESKTOP_ICON_EXACT
+RELEASE_EXACT = {"tools/release.py", "tools/README_release.txt",
+                 "tools/zorin_release.py", "tools/m12os_zorin_launcher.py"} | DESKTOP_ICON_EXACT
 BLOCKED_PARTS = {"__pycache__", "backups", "updates", "logs", "current_phone_snapshot",
                  "phone_data_before_restore", "restore_payload", "recovered_m12_data"}
 REL_VERSION = re.compile(r"\d+\.\d+\.\d+")
@@ -599,15 +601,22 @@ def main():
         print(f"Using prepared, unpublished version {ver}", flush=True)
     else:
         print(f"Selected next release version: {current} → {ver}", flush=True)
-    print(f"\nM12 OS {ver} — one-command Android release\n", flush=True)
+    print(f"\nM12 OS {ver} — one-command Zorin + Android release\n", flush=True)
     branch, start_head = remote_preflight(tag, ver, releases=releases)
     env = clean_build_env()
     tools = sdk_tools(cfg)
     expected_version_code(ver, cfg["app"]["android.minapi"])
+    from zorin_release import ZorinReleaseError, build_zorin_deb, check_zorin_host
+    try:
+        python_minor = check_zorin_host()
+    except ZorinReleaseError as error:
+        raise ReleaseError(str(error)) from error
     native_cache = find_native_cache(REPO)
     generated = expected_buildozer_files()
     set_version(REPO, current, ver)
     files, changes, ignored = choose_sources()
+    require({"tools/zorin_release.py", "tools/m12os_zorin_launcher.py"} <= files.keys(),
+            "Zorin production release tools missing from approved source snapshot")
     print("Release source changes:", *(changes or ["(none)"]), sep="\n  ")
     print(f"Ignoring {len(ignored)} unrelated working-tree paths. No personal files staged.")
     output = Path.home() / "Downloads" / ("M12_OS_v" + ver)
@@ -629,6 +638,13 @@ def main():
     update = attempt / ("M12_OS" + ver.replace(".", "_") + ".zip")
     shipped = make_update_zip(files, stage, update)
     print(f"App Update ZIP (application code and approved assets): {len(shipped)} files", flush=True)
+    try:
+        deb = build_zorin_deb(stage, files, [n for n in files if runtime_file(n)],
+                              test_stage / "tools/m12os_zorin_launcher.py", ver,
+                              attempt, env, python_minor)
+    except ZorinReleaseError as error:
+        raise ReleaseError(str(error)) from error
+    verify_snapshot(files)
     run(["buildozer", "android", "debug"], cwd=stage, env=env)
     apk_candidates = list((stage / "bin").glob("*.apk"))
     require(len(apk_candidates) == 1, "Expected exactly one newly built APK")
@@ -640,10 +656,11 @@ def main():
     require(not git("diff", "--cached", "--name-only"), "Git index changed during release")
     new_files, new_changes, _ = choose_sources()
     require(new_files == files and new_changes == changes, "Release inputs changed")
-    artifacts = [update, apk]
+    artifacts = [update, apk, deb]
     checksums = attempt / "SHA256SUMS.txt"
     artifact_digests = {p.name: digest(p) for p in artifacts}
     checksums.write_text("".join(f"{artifact_digests[p.name]}  {p.name}\n" for p in artifacts))
+    checksums_digest = digest(checksums)
     artifacts.append(checksums)
     print("\nVerified artifacts:")
     for p in artifacts:
@@ -668,13 +685,14 @@ def main():
         payload = subprocess.check_output(["git", "show", f"{commit}:{name}"], cwd=REPO)
         require(hashlib.sha256(payload).hexdigest() == files[name],
                 f"Committed source differs from verified artifact: {name}")
-    require(all(digest(p) == artifact_digests[p.name] for p in artifacts[:2]),
+    require(all(digest(p) == artifact_digests[p.name] for p in artifacts[:-1])
+            and digest(checksums) == checksums_digest,
             "Artifact changed before publication")
     run(["git", "push", "origin", "HEAD:refs/heads/" + branch])
     notes = (f"M12 OS {ver}\n\n" + ((args.notes + "\n\n") if args.notes else "") + "Automated regression tests passed. "
-             "Android APK signing identity and application-only App Update ZIP verified.\n"
-             "Use the ZIP in M12 OS App Update. Install the APK over the existing app "
-             "if native Android components are needed. Preserve existing app data.")
+             "Android APK signing identity, Zorin amd64 production installer and application-only App Update ZIP verified.\n"
+             "Android: use App Update to install the APK. Zorin: install the .deb with apt. "
+             "The ZIP remains available for source-only desktop App Update. Preserve existing app data.")
     gh("release", "create", tag, *map(str, artifacts), "--draft",
        "--title", f"M12 OS {ver}", "--target", commit, "--notes", notes)
     draft = json.loads(gh("release", "view", tag, "--json",
@@ -696,6 +714,7 @@ def main():
     require(latest["tagName"] == tag and not latest["isDraft"],
             "Publication requested but Latest could not be verified")
     print("\nPUBLISHED:", latest["url"])
+    print("Install Zorin production: sudo apt install " + shlex.quote(str(deb)))
 
 
 if __name__ == "__main__":
