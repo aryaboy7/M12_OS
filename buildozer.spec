@@ -14,7 +14,7 @@ source.include_exts = py,kv,json,png,jpg,jpeg,atlas,wav,mp3,m4a,txt,aar,xml
 # Keep local development/build folders out of the APK.
 source.exclude_dirs = .git,.github,.venv,.buildozer,bin,backups,updates,__pycache__,current_phone_snapshot,phone_data_before_restore,recovered_m12_data,restore_payload
 
-version = 0.5.18
+version = 0.5.19
 
 # M12 Android dependencies.
 # sounddevice and numpy are intentionally NOT included:

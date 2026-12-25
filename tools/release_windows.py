@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import subprocess
 import sys
 import tempfile
 
@@ -92,6 +93,14 @@ Name: "{{userdesktop}}\M12 OS"; Filename: "{{app}}\{rel}"; Parameters: "-I -B ""
 '''
     
 
+def verify_packaged_graphics(exe, pkg, work, smoke_env):
+    try:
+        subprocess.run([str(exe), "-I", "-B", str(pkg / "bootstrap.py"), "--verify-graphics"],
+                       cwd=work, env=smoke_env, check=True, stdout=sys.stderr, timeout=120)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        raise ReleaseError("Windows packaged graphics smoke test failed: " + str(error)) from error
+
+
 def build_windows(ver, work, populate):
     require_tools()
     env = build_env()
@@ -121,6 +130,11 @@ def build_windows(ver, work, populate):
             "(kivy,PIL,requests,openai,numpy,sounddevice,dateutil,websockets,cv2))")
     smoke_env = dict(env, KIVY_HOME=str(work / "kivy-smoke"), KIVY_NO_ARGS="1")
     run([exe, "-I", "-B", "-c", code, vendor], cwd=work, env=smoke_env)
+    # M12-013: import-only smoke tests missed the native graphics loader.
+    # Run the actual packaged bootstrap's probe, isolated from personal state.
+    # The SSH service may lack a visible desktop; even then require native DLL
+    # and compiled SDL2 provider loading. Never wait indefinitely for a window.
+    verify_packaged_graphics(exe, pkg, work, smoke_env)
     observed = {p.relative_to(pkg / "app").as_posix() for p in (pkg / "app").rglob("*") if p.is_file()}
     require(observed == set(hashes) and all(sha(pkg / "app" / p) == h for p, h in hashes.items()),
             "Unexpected or modified Windows application payload")
